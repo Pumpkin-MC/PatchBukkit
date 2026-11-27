@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use pumpkin_util::math::{position::BlockPos, vector2::Vector2, vector3::Vector3};
-
-use crate::java::native_callbacks::{CALLBACK_CONTEXT, utils::with_player_uuid};
+use crate::{
+    java::native_callbacks::{CALLBACK_CONTEXT, utils::with_player_uuid},
+    wit::{WitBlockFlags, WitBlockPos, WitWorld, from_wit_uuid, to_wit_uuid},
+};
 
 /// Whether any virtual Netty channel on the Java side has custom pipeline handlers
 /// (e.g. PacketEvents / ProtocolLib) that require forwarding inbound/outbound packets.
@@ -25,10 +26,49 @@ type PacketUpcallFn = unsafe extern "C" fn(
 
 type HeartbeatUpcallFn = unsafe extern "C" fn();
 
+fn find_world_by_pair(world_msb: i64, world_lsb: i64) -> Option<WitWorld> {
+    let ctx = CALLBACK_CONTEXT.get()?;
+    let target = uuid::Uuid::from_u64_pair(world_msb as u64, world_lsb as u64);
+    let worlds = ctx.server.get_all_worlds();
+    let mut fallback = None;
+    for world in worlds {
+        if from_wit_uuid(world.get_uuid()) == target {
+            return Some(world);
+        }
+        if fallback.is_none() {
+            fallback = Some(world);
+        }
+    }
+    fallback
+}
+
+/// Whether `PacketReceivedEvent` and `PacketSentEvent` have been registered with Pumpkin.
+static PACKET_EVENTS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
 /// Fast-path FFI entrypoint to toggle Rust-side packet event dispatch (`PacketReceivedEvent` / `PacketSentEvent`).
 #[unsafe(no_mangle)]
 pub extern "C" fn ffi_fast_set_packet_interception(enabled: i32) {
-    PACKET_INTERCEPTION_ENABLED.store(enabled != 0, Ordering::Relaxed);
+    let enabled = enabled != 0;
+    PACKET_INTERCEPTION_ENABLED.store(enabled, Ordering::Relaxed);
+    if enabled
+        && let Some(ctx) = CALLBACK_CONTEXT.get()
+        && !PACKET_EVENTS_REGISTERED.swap(true, Ordering::AcqRel)
+    {
+        use crate::java::native_callbacks::events::register_wit_event;
+        use crate::wit::{WitEventPriority, WitEventType};
+        register_wit_event(
+            &ctx.plugin_context,
+            WitEventType::PacketReceived,
+            WitEventPriority::Normal,
+            false,
+        );
+        register_wit_event(
+            &ctx.plugin_context,
+            WitEventType::PacketSent,
+            WitEventPriority::Normal,
+            true,
+        );
+    }
 }
 
 /// Fast-path FFI entrypoint called by `NativeFastPathFfi.init` to register Panama FFM upcall stubs.
@@ -100,21 +140,10 @@ pub extern "C" fn ffi_fast_get_block_state_id(
     y: i32,
     z: i32,
 ) -> i32 {
-    let Some(ctx) = CALLBACK_CONTEXT.get() else {
+    let Some(world) = find_world_by_pair(world_msb, world_lsb) else {
         return -1;
     };
-    let world_uuid = uuid::Uuid::from_u64_pair(world_msb as u64, world_lsb as u64);
-    let worlds = ctx.plugin_context.server.worlds.load();
-    let Some(world) = worlds
-        .iter()
-        .find(|w| w.uuid == world_uuid)
-        .or_else(|| worlds.first())
-    else {
-        return -1;
-    };
-
-    let pos = BlockPos::new(x, y, z);
-    i32::from(world.get_block_state(&pos).id.as_u16())
+    i32::from(world.get_block_state_id(WitBlockPos { x, y, z }))
 }
 
 /// Fast-path FFI entrypoint to write a block state ID (`u16`) directly
@@ -132,32 +161,22 @@ pub extern "C" fn ffi_fast_set_block_state_id(
     if !(0..=65535).contains(&state_id) {
         return 0;
     }
-    let Some(ctx) = CALLBACK_CONTEXT.get() else {
-        return 0;
-    };
-    let world_uuid = uuid::Uuid::from_u64_pair(world_msb as u64, world_lsb as u64);
-    let worlds = ctx.plugin_context.server.worlds.load();
-    let Some(world) = worlds
-        .iter()
-        .find(|w| w.uuid == world_uuid)
-        .or_else(|| worlds.first())
-    else {
+    let Some(world) = find_world_by_pair(world_msb, world_lsb) else {
         return 0;
     };
 
-    let pos = BlockPos::new(x, y, z);
-    let id = pumpkin_data::BlockStateId::new_or_air(state_id as u16);
-    let flags = if apply_physics != 0 {
-        pumpkin::world::BlockFlags::NOTIFY_ALL
-    } else {
-        pumpkin::world::BlockFlags::NOTIFY_LISTENERS
-    };
-    let (chunk_coordinate, _) = pos.chunk_and_chunk_relative_position();
-    if !world.level.is_chunk_loaded(&chunk_coordinate) {
-        ctx.runtime
-            .block_on(world.level.get_or_fetch_chunk(chunk_coordinate, |_| ()));
+    let chunk_x = x.div_euclid(16);
+    let chunk_z = z.div_euclid(16);
+    if !world.is_chunk_loaded(chunk_x, chunk_z) {
+        let _ = world.get_chunk_at_async(chunk_x, chunk_z);
     }
-    world.set_block_state(&pos, id, flags);
+
+    let flags = if apply_physics != 0 {
+        WitBlockFlags::NOTIFY_NEIGHBORS | WitBlockFlags::NOTIFY_LISTENERS
+    } else {
+        WitBlockFlags::NOTIFY_LISTENERS
+    };
+    world.set_block_state(WitBlockPos { x, y, z }, state_id as u16, flags);
     1
 }
 
@@ -178,41 +197,38 @@ pub extern "C" fn ffi_fast_teleport_entity(
         return 0;
     };
     let entity_uuid = uuid::Uuid::from_u64_pair(entity_msb as u64, entity_lsb as u64);
-    let position = Vector3::new(x, y, z);
+    let position = (x, y, z);
 
     if let Some(()) = with_player_uuid(entity_uuid, |player| {
-        player.living_entity.entity.pos.store(position);
-        player.living_entity.entity.yaw.store(yaw);
-        player.living_entity.entity.pitch.store(pitch);
         let target_world = if world_msb != 0 || world_lsb != 0 {
             let world_uuid = uuid::Uuid::from_u64_pair(world_msb as u64, world_lsb as u64);
-            ctx.plugin_context
-                .server
-                .worlds
-                .load()
-                .iter()
-                .find(|w| w.uuid == world_uuid)
-                .cloned()
-                .unwrap_or_else(|| player.living_entity.entity.world.load_full())
+            ctx.server
+                .get_all_worlds()
+                .into_iter()
+                .find(|w| from_wit_uuid(w.get_uuid()) == world_uuid)
+                .unwrap_or_else(|| player.get_world())
         } else {
-            player.living_entity.entity.world.load_full()
+            player.get_world()
         };
-        player
-            .living_entity
-            .entity
-            .teleport(position, Some(yaw), Some(pitch), &target_world);
+        player.teleport(position, Some(yaw), Some(pitch), target_world);
     }) {
         return 1;
     }
 
-    let worlds = ctx.plugin_context.server.worlds.load();
-    for world in worlds.iter() {
-        if let Some(entity) = world.get_entity_by_uuid(entity_uuid) {
-            let base = entity.get_entity();
-            base.pos.store(position);
-            base.yaw.store(yaw);
-            base.pitch.store(pitch);
-            base.teleport(position, Some(yaw), Some(pitch), world);
+    let wit_uuid = to_wit_uuid(entity_uuid);
+    for world in ctx.server.get_all_worlds() {
+        if let Some(entity) = world.get_entity_by_uuid(wit_uuid) {
+            let target_world = if world_msb != 0 || world_lsb != 0 {
+                let world_uuid = uuid::Uuid::from_u64_pair(world_msb as u64, world_lsb as u64);
+                ctx.server
+                    .get_all_worlds()
+                    .into_iter()
+                    .find(|w| from_wit_uuid(w.get_uuid()) == world_uuid)
+                    .unwrap_or(world)
+            } else {
+                world
+            };
+            entity.teleport_with_rotation(position, yaw, pitch, target_world);
             return 1;
         }
     }
@@ -229,11 +245,11 @@ pub extern "C" fn ffi_fast_set_entity_velocity(
     vy: f64,
     vz: f64,
 ) -> i32 {
-    let velocity = Vector3::new(vx, vy, vz);
+    let velocity = (vx, vy, vz);
     let entity_uuid = uuid::Uuid::from_u64_pair(entity_msb as u64, entity_lsb as u64);
 
     if let Some(()) = with_player_uuid(entity_uuid, |player| {
-        player.living_entity.entity.set_velocity(velocity);
+        player.set_velocity(velocity);
     }) {
         return 1;
     }
@@ -241,9 +257,10 @@ pub extern "C" fn ffi_fast_set_entity_velocity(
     let Some(ctx) = CALLBACK_CONTEXT.get() else {
         return 0;
     };
-    for world in ctx.plugin_context.server.worlds.load().iter() {
-        if let Some(entity) = world.get_entity_by_uuid(entity_uuid) {
-            entity.get_entity().set_velocity(velocity);
+    let wit_uuid = to_wit_uuid(entity_uuid);
+    for world in ctx.server.get_all_worlds() {
+        if let Some(entity) = world.get_entity_by_uuid(wit_uuid) {
+            entity.set_velocity(velocity);
             return 1;
         }
     }
@@ -268,18 +285,18 @@ pub unsafe extern "C" fn ffi_fast_sync_entity_state(
     let entity_uuid = uuid::Uuid::from_u64_pair(entity_msb as u64, entity_lsb as u64);
 
     if let Some(()) = with_player_uuid(entity_uuid, |player| {
-        let base = &player.living_entity.entity;
-        let pos = base.pos.load();
-        let vel = base.velocity.load();
-        let yaw = f64::from(base.yaw.load());
-        let pitch = f64::from(base.pitch.load());
+        let base = player.as_entity();
+        let (x, y, z) = base.get_position();
+        let (vx, vy, vz) = base.get_velocity();
+        let yaw = f64::from(base.get_yaw());
+        let pitch = f64::from(base.get_pitch());
         unsafe {
-            *out_ptr.add(0) = pos.x;
-            *out_ptr.add(1) = pos.y;
-            *out_ptr.add(2) = pos.z;
-            *out_ptr.add(3) = vel.x;
-            *out_ptr.add(4) = vel.y;
-            *out_ptr.add(5) = vel.z;
+            *out_ptr.add(0) = x;
+            *out_ptr.add(1) = y;
+            *out_ptr.add(2) = z;
+            *out_ptr.add(3) = vx;
+            *out_ptr.add(4) = vy;
+            *out_ptr.add(5) = vz;
             *out_ptr.add(6) = yaw;
             *out_ptr.add(7) = pitch;
         }
@@ -290,20 +307,20 @@ pub unsafe extern "C" fn ffi_fast_sync_entity_state(
     let Some(ctx) = CALLBACK_CONTEXT.get() else {
         return 0;
     };
-    for world in ctx.plugin_context.server.worlds.load().iter() {
-        if let Some(entity) = world.get_entity_by_uuid(entity_uuid) {
-            let base = entity.get_entity();
-            let pos = base.pos.load();
-            let vel = base.velocity.load();
-            let yaw = f64::from(base.yaw.load());
-            let pitch = f64::from(base.pitch.load());
+    let wit_uuid = to_wit_uuid(entity_uuid);
+    for world in ctx.server.get_all_worlds() {
+        if let Some(entity) = world.get_entity_by_uuid(wit_uuid) {
+            let (x, y, z) = entity.get_position();
+            let (vx, vy, vz) = entity.get_velocity();
+            let yaw = f64::from(entity.get_yaw());
+            let pitch = f64::from(entity.get_pitch());
             unsafe {
-                *out_ptr.add(0) = pos.x;
-                *out_ptr.add(1) = pos.y;
-                *out_ptr.add(2) = pos.z;
-                *out_ptr.add(3) = vel.x;
-                *out_ptr.add(4) = vel.y;
-                *out_ptr.add(5) = vel.z;
+                *out_ptr.add(0) = x;
+                *out_ptr.add(1) = y;
+                *out_ptr.add(2) = z;
+                *out_ptr.add(3) = vx;
+                *out_ptr.add(4) = vy;
+                *out_ptr.add(5) = vz;
                 *out_ptr.add(6) = yaw;
                 *out_ptr.add(7) = pitch;
             }
@@ -330,11 +347,12 @@ pub unsafe extern "C" fn ffi_fast_send_raw_packet(
         return 0;
     }
     let slice = unsafe { std::slice::from_raw_parts(data_ptr, data_len as usize) };
-    let payload = bytes::Bytes::copy_from_slice(slice);
     let player_uuid = uuid::Uuid::from_u64_pair(player_msb as u64, player_lsb as u64);
 
     if let Some(()) = with_player_uuid(player_uuid, |player| {
-        player.client.try_enqueue_packet_data_unobserved(payload);
+        if let Some(java_player) = player.as_java() {
+            java_player.send_raw_packet_data_unobserved(slice);
+        }
     }) {
         1
     } else {
@@ -351,33 +369,18 @@ pub extern "C" fn ffi_fast_load_chunk(
     chunk_z: i32,
     generate: i32,
 ) -> i32 {
-    let Some(ctx) = CALLBACK_CONTEXT.get() else {
-        return 0;
-    };
-    let world_uuid = uuid::Uuid::from_u64_pair(world_msb as u64, world_lsb as u64);
-    let worlds = ctx.plugin_context.server.worlds.load();
-    let Some(world) = worlds
-        .iter()
-        .find(|w| w.uuid == world_uuid)
-        .or_else(|| worlds.first())
-    else {
+    let Some(world) = find_world_by_pair(world_msb, world_lsb) else {
         return 0;
     };
 
-    let chunk_pos = Vector2::new(chunk_x, chunk_z);
-    if !world.level.is_chunk_loaded(&chunk_pos) {
-        if generate == 0 && ffi_fast_is_chunk_generated(world_msb, world_lsb, chunk_x, chunk_z) == 0
-        {
-            return 0;
-        }
-        let fut = world.level.get_or_fetch_chunk(chunk_pos, |_| ());
-        if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::block_in_place(|| ctx.runtime.block_on(fut));
-        } else {
-            ctx.runtime.block_on(fut);
-        }
+    if world.is_chunk_loaded(chunk_x, chunk_z) {
+        return 1;
     }
-    1
+    if world.load_chunk(chunk_x, chunk_z, generate != 0).is_some() {
+        1
+    } else {
+        0
+    }
 }
 
 /// Fast-path FFI entrypoint to check if a chunk is loaded in memory or generated on disk.
@@ -388,51 +391,10 @@ pub extern "C" fn ffi_fast_is_chunk_generated(
     chunk_x: i32,
     chunk_z: i32,
 ) -> i32 {
-    let Some(ctx) = CALLBACK_CONTEXT.get() else {
+    let Some(world) = find_world_by_pair(world_msb, world_lsb) else {
         return 0;
     };
-    let world_uuid = uuid::Uuid::from_u64_pair(world_msb as u64, world_lsb as u64);
-    let worlds = ctx.plugin_context.server.worlds.load();
-    let Some(world) = worlds
-        .iter()
-        .find(|w| w.uuid == world_uuid)
-        .or_else(|| worlds.first())
-    else {
-        return 0;
-    };
-
-    let chunk_pos = Vector2::new(chunk_x, chunk_z);
-    if world.level.is_chunk_loaded(&chunk_pos) {
-        return 1;
-    }
-
-    let region_x = chunk_x.div_euclid(32);
-    let region_z = chunk_z.div_euclid(32);
-    let region_path = world
-        .level
-        .level_folder
-        .region_folder
-        .join(format!("r.{region_x}.{region_z}.mca"));
-    if let Ok(mut file) = std::fs::File::open(&region_path) {
-        use std::io::{Read, Seek, SeekFrom};
-        let rel_x = chunk_x.rem_euclid(32) as u64;
-        let rel_z = chunk_z.rem_euclid(32) as u64;
-        let index = rel_x + rel_z * 32;
-        let offset_pos = index * 4;
-        if file.seek(SeekFrom::Start(offset_pos)).is_ok() {
-            let mut buf = [0u8; 4];
-            if file.read_exact(&mut buf).is_ok() {
-                let sector_offset =
-                    ((buf[0] as u32) << 16) | ((buf[1] as u32) << 8) | (buf[2] as u32);
-                let sector_count = buf[3];
-                if sector_offset > 0 && sector_count > 0 {
-                    return 1;
-                }
-            }
-        }
-    }
-
-    0
+    i32::from(world.is_chunk_generated(chunk_x, chunk_z))
 }
 
 pub fn initialize_fast_path_callbacks(env: &mut jni::Env) -> anyhow::Result<()> {

@@ -1,17 +1,9 @@
 use std::collections::HashMap;
-use std::io::Cursor;
-use std::sync::Arc;
-
-use pumpkin_data::game_rules::{GameRule, GameRuleValue};
-use pumpkin_nbt::Nbt;
-use pumpkin_nbt::deserializer::NbtReadHelperJava;
-use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
-use pumpkin_world::chunk::ChunkHeightmapType;
 
 use crate::{
     java::native_callbacks::{
         CALLBACK_CONTEXT,
+        itemstack::proto_item_to_wit,
         sound::{resolve_sound, resolve_sound_category},
     },
     proto::patchbukkit::{
@@ -31,95 +23,108 @@ use crate::{
             SpawnWorldEntityResponse, StrikeLightningRequest, WorldBorderData,
         },
     },
+    wit::{
+        ALL_GAME_RULE, WitBlockFlags, WitBlockPos, WitEntityType, WitExplosionInteraction,
+        WitGameRule, WitGameRuleValue, WitHeightmapType, WitParticle, WitWorld, WitWorldDifficulty,
+        WitWorldSpawnLocation, biome_to_name, entity_type_from_name, entity_type_to_name,
+        format_block_state, from_wit_uuid, game_rule_from_name, parse_block_state_id,
+        particle_from_name, to_wit_uuid,
+    },
 };
 
-pub(crate) fn find_world(
-    world_uuid_proto: Option<&ProtoUuid>,
-) -> Option<Arc<pumpkin::world::World>> {
+pub(crate) fn find_world(world_uuid_proto: Option<&ProtoUuid>) -> Option<WitWorld> {
     let ctx = CALLBACK_CONTEXT.get()?;
-    let worlds = ctx.plugin_context.server.worlds.load();
-    if let Some(proto) = world_uuid_proto
-        && let Ok(world_uuid) = uuid::Uuid::parse_str(&proto.value)
-        && let Some(found) = worlds.iter().find(|w| w.uuid == world_uuid)
-    {
-        return Some(found.clone());
+    let target = world_uuid_proto.and_then(|p| uuid::Uuid::parse_str(&p.value).ok());
+    let mut fallback = None;
+    for world in ctx.server.get_all_worlds() {
+        if let Some(target_uuid) = target
+            && from_wit_uuid(world.get_uuid()) == target_uuid
+        {
+            return Some(world);
+        }
+        if fallback.is_none() {
+            fallback = Some(world);
+        }
     }
-    worlds.first().cloned()
+    fallback
 }
 
-pub(crate) fn find_world_exact(world_uuid: uuid::Uuid) -> Option<Arc<pumpkin::world::World>> {
+pub(crate) fn find_world_exact(world_uuid: uuid::Uuid) -> Option<WitWorld> {
     let ctx = CALLBACK_CONTEXT.get()?;
-    ctx.plugin_context
-        .server
-        .worlds
-        .load()
-        .iter()
-        .find(|w| w.uuid == world_uuid)
-        .cloned()
+    ctx.server
+        .get_all_worlds()
+        .into_iter()
+        .find(|w| from_wit_uuid(w.get_uuid()) == world_uuid)
 }
 
-fn ensure_chunk_loaded(world: &Arc<pumpkin::world::World>, pos: &BlockPos) {
-    let (chunk_coordinate, _) = pos.chunk_and_chunk_relative_position();
-    if !world.level.is_chunk_loaded(&chunk_coordinate)
-        && let Some(ctx) = CALLBACK_CONTEXT.get()
-    {
-        ctx.runtime
-            .block_on(world.level.get_or_fetch_chunk(chunk_coordinate, |_| ()));
+fn ensure_chunk_loaded(world: &WitWorld, x: i32, z: i32) {
+    let chunk_x = x.div_euclid(16);
+    let chunk_z = z.div_euclid(16);
+    if !world.is_chunk_loaded(chunk_x, chunk_z) {
+        let _ = world.get_chunk_at_async(chunk_x, chunk_z);
     }
 }
 
-const LEGACY_GAMERULE_ALIASES: &[(&str, GameRule, bool)] = &[
-    ("doDaylightCycle", GameRule::AdvanceTime, false),
-    ("doWeatherCycle", GameRule::AdvanceWeather, false),
-    ("doTileDrops", GameRule::BlockDrops, false),
-    ("doEntityDrops", GameRule::EntityDrops, false),
-    ("doMobLoot", GameRule::MobDrops, false),
-    ("doMobSpawning", GameRule::SpawnMobs, false),
-    ("doPatrolSpawning", GameRule::SpawnPatrols, false),
-    ("doTraderSpawning", GameRule::SpawnWanderingTraders, false),
-    ("doInsomnia", GameRule::SpawnPhantoms, false),
-    ("doWardenSpawning", GameRule::SpawnWardens, false),
-    ("doImmediateRespawn", GameRule::ImmediateRespawn, false),
-    ("doLimitedCrafting", GameRule::LimitedCrafting, false),
-    ("doFireTick", GameRule::FireSpreadRadiusAroundPlayer, false),
-    ("doVinesSpread", GameRule::SpreadVines, false),
+const LEGACY_GAMERULE_ALIASES: &[(&str, WitGameRule, bool)] = &[
+    ("doDaylightCycle", WitGameRule::AdvanceTime, false),
+    ("doWeatherCycle", WitGameRule::AdvanceWeather, false),
+    ("doTileDrops", WitGameRule::BlockDrops, false),
+    ("doEntityDrops", WitGameRule::EntityDrops, false),
+    ("doMobLoot", WitGameRule::MobDrops, false),
+    ("doMobSpawning", WitGameRule::SpawnMobs, false),
+    ("doPatrolSpawning", WitGameRule::SpawnPatrols, false),
+    (
+        "doTraderSpawning",
+        WitGameRule::SpawnWanderingTraders,
+        false,
+    ),
+    ("doInsomnia", WitGameRule::SpawnPhantoms, false),
+    ("doWardenSpawning", WitGameRule::SpawnWardens, false),
+    ("doImmediateRespawn", WitGameRule::ImmediateRespawn, false),
+    ("doLimitedCrafting", WitGameRule::LimitedCrafting, false),
+    (
+        "doFireTick",
+        WitGameRule::FireSpreadRadiusAroundPlayer,
+        false,
+    ),
+    ("doVinesSpread", WitGameRule::SpreadVines, false),
     (
         "naturalRegeneration",
-        GameRule::NaturalHealthRegeneration,
+        WitGameRule::NaturalHealthRegeneration,
         false,
     ),
     (
         "announceAdvancements",
-        GameRule::ShowAdvancementMessages,
+        WitGameRule::ShowAdvancementMessages,
         false,
     ),
-    ("spawnRadius", GameRule::RespawnRadius, false),
+    ("spawnRadius", WitGameRule::RespawnRadius, false),
     (
         "disableElytraMovementCheck",
-        GameRule::ElytraMovementCheck,
+        WitGameRule::ElytraMovementCheck,
         true,
     ),
     (
         "disablePlayerMovementCheck",
-        GameRule::PlayerMovementCheck,
+        WitGameRule::PlayerMovementCheck,
         true,
     ),
-    ("disableRaids", GameRule::Raids, true),
+    ("disableRaids", WitGameRule::Raids, true),
     (
         "maxCommandChainLength",
-        GameRule::MaxCommandSequenceLength,
+        WitGameRule::MaxCommandSequenceLength,
         false,
     ),
-    ("maxCommandForkCount", GameRule::MaxCommandForks, false),
+    ("maxCommandForkCount", WitGameRule::MaxCommandForks, false),
     (
         "commandModificationBlockLimit",
-        GameRule::MaxBlockModifications,
+        WitGameRule::MaxBlockModifications,
         false,
     ),
-    ("minecartMaxSpeed", GameRule::MaxMinecartSpeed, false),
+    ("minecartMaxSpeed", WitGameRule::MaxMinecartSpeed, false),
     (
         "snowAccumulationHeight",
-        GameRule::MaxSnowAccumulationHeight,
+        WitGameRule::MaxSnowAccumulationHeight,
         false,
     ),
 ];
@@ -140,23 +145,28 @@ fn snake_to_camel(snake: &str) -> String {
     out
 }
 
+fn format_gamerule_value(val: WitGameRuleValue) -> String {
+    match val {
+        WitGameRuleValue::Bool(b) => b.to_string(),
+        WitGameRuleValue::Int(i) => i.to_string(),
+    }
+}
+
 /// Resolves a modern snake_case (`minecraft:keep_inventory`, `keep_inventory`) or
 /// legacy Bukkit camelCase (`keepInventory`, `doDaylightCycle`) gamerule name into
-/// a Pumpkin `GameRule` and whether boolean polarity is inverted relative to the legacy name.
-fn resolve_gamerule(name: &str) -> Option<(GameRule, bool)> {
+/// a WIT `GameRule` and whether boolean polarity is inverted relative to the legacy name.
+fn resolve_gamerule(name: &str) -> Option<(WitGameRule, bool)> {
     let stripped = name.strip_prefix("minecraft:").unwrap_or(name);
 
-    // 1. Exact snake_case match against Pumpkin's GameRule::Display
-    for rule in GameRule::all() {
-        if rule.to_string().eq_ignore_ascii_case(stripped) {
-            return Some((rule.clone(), false));
-        }
+    // 1. Exact snake_case match
+    if let Some(rule) = game_rule_from_name(stripped) {
+        return Some((rule, false));
     }
 
     // 2. Legacy Bukkit / pre-1.21.11 camelCase aliases
-    for (alias, rule, inverted) in LEGACY_GAMERULE_ALIASES {
-        if *alias == stripped {
-            return Some((rule.clone(), *inverted));
+    for &(alias, rule, inverted) in LEGACY_GAMERULE_ALIASES {
+        if alias == stripped {
+            return Some((rule, inverted));
         }
     }
 
@@ -172,40 +182,34 @@ fn resolve_gamerule(name: &str) -> Option<(GameRule, bool)> {
             snake.push(ch.to_ascii_lowercase());
         }
     }
-    for rule in GameRule::all() {
-        if rule.to_string() == snake {
-            return Some((rule.clone(), false));
-        }
-    }
-
-    None
+    game_rule_from_name(&snake).map(|rule| (rule, false))
 }
 
-fn resolve_entity_type(name: &str) -> Option<&'static pumpkin_data::entity::EntityType> {
+fn resolve_entity_type(name: &str) -> Option<WitEntityType> {
+    if let Some(et) = entity_type_from_name(name) {
+        return Some(et);
+    }
     let clean = name
         .strip_prefix("minecraft:")
         .unwrap_or(name)
         .to_ascii_lowercase();
-    if let Some(et) = pumpkin_data::entity::EntityType::from_name(&clean) {
-        return Some(et);
-    }
     match clean.as_str() {
-        "lightning" => Some(&pumpkin_data::entity::EntityType::LIGHTNING_BOLT),
-        "dropped_item" => Some(&pumpkin_data::entity::EntityType::ITEM),
-        "primed_tnt" => Some(&pumpkin_data::entity::EntityType::TNT),
-        "mushroom_cow" => Some(&pumpkin_data::entity::EntityType::MOOSHROOM),
-        "snowman" => Some(&pumpkin_data::entity::EntityType::SNOW_GOLEM),
-        "ender_crystal" => Some(&pumpkin_data::entity::EntityType::END_CRYSTAL),
-        "firework" => Some(&pumpkin_data::entity::EntityType::FIREWORK_ROCKET),
-        "fishing_hook" => Some(&pumpkin_data::entity::EntityType::FISHING_BOBBER),
-        "thrown_exp_bottle" => Some(&pumpkin_data::entity::EntityType::EXPERIENCE_BOTTLE),
-        "leash_hitch" => Some(&pumpkin_data::entity::EntityType::LEASH_KNOT),
-        "minecart_chest" => Some(&pumpkin_data::entity::EntityType::CHEST_MINECART),
-        "minecart_furnace" => Some(&pumpkin_data::entity::EntityType::FURNACE_MINECART),
-        "minecart_hopper" => Some(&pumpkin_data::entity::EntityType::HOPPER_MINECART),
-        "minecart_tnt" => Some(&pumpkin_data::entity::EntityType::TNT_MINECART),
-        "minecart_command" => Some(&pumpkin_data::entity::EntityType::COMMAND_BLOCK_MINECART),
-        "minecart_mob_spawner" => Some(&pumpkin_data::entity::EntityType::SPAWNER_MINECART),
+        "lightning" => Some(WitEntityType::LightningBolt),
+        "dropped_item" => Some(WitEntityType::Item),
+        "primed_tnt" => Some(WitEntityType::Tnt),
+        "mushroom_cow" => Some(WitEntityType::Mooshroom),
+        "snowman" => Some(WitEntityType::SnowGolem),
+        "ender_crystal" => Some(WitEntityType::EndCrystal),
+        "firework" => Some(WitEntityType::FireworkRocket),
+        "fishing_hook" => Some(WitEntityType::FishingBobber),
+        "thrown_exp_bottle" => Some(WitEntityType::ExperienceBottle),
+        "leash_hitch" => Some(WitEntityType::LeashKnot),
+        "minecart_chest" => Some(WitEntityType::ChestMinecart),
+        "minecart_furnace" => Some(WitEntityType::FurnaceMinecart),
+        "minecart_hopper" => Some(WitEntityType::HopperMinecart),
+        "minecart_tnt" => Some(WitEntityType::TntMinecart),
+        "minecart_command" => Some(WitEntityType::CommandBlockMinecart),
+        "minecart_mob_spawner" => Some(WitEntityType::SpawnerMinecart),
         _ => None,
     }
 }
@@ -214,137 +218,88 @@ pub fn ffi_native_bridge_get_block_data_impl(
     request: GetBlockDataRequest,
 ) -> Option<GetBlockDataResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
-    let pos = BlockPos::new(request.x, request.y, request.z);
-
-    let state_id = world.get_block_state(&pos).id;
-    let block = pumpkin_data::Block::from_state_id(state_id);
-    let key = block.name;
-    let mut block_state = if key.starts_with("minecraft:") {
-        key.to_string()
-    } else {
-        format!("minecraft:{key}")
-    };
-
-    if let Some(props) = block.properties(state_id) {
-        let props = props.to_props();
-        if !props.is_empty() {
-            block_state.push('[');
-            for (i, prop) in props.iter().enumerate() {
-                if i > 0 {
-                    block_state.push(',');
-                }
-                block_state.push_str(prop.key_str());
-                block_state.push('=');
-                block_state.push_str(prop.value_str());
-            }
-            block_state.push(']');
-        }
-    }
-
-    Some(GetBlockDataResponse { block_state })
+    let state = world.get_block_state(WitBlockPos {
+        x: request.x,
+        y: request.y,
+        z: request.z,
+    });
+    Some(GetBlockDataResponse {
+        block_state: format_block_state(&state),
+    })
 }
 
 pub fn ffi_native_bridge_set_block_data_impl(request: SetBlockDataRequest) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-    let pos = BlockPos::new(request.x, request.y, request.z);
-
-    let block_state_str = request.block_state;
-    let clean_key = block_state_str
-        .split('[')
-        .next()
-        .unwrap_or(&block_state_str)
-        .trim_start_matches("minecraft:");
-
-    let state_id = if let Some(b) = pumpkin_data::Block::from_registry_key(clean_key) {
-        match block_state_str.split_once('[') {
-            Some((_, props_str)) => {
-                let props: Vec<pumpkin_data::Property> = props_str
-                    .trim_end_matches(']')
-                    .split(',')
-                    .filter_map(|pair| pair.split_once('='))
-                    .filter_map(|(k, v)| pumpkin_data::Property::from_str_pair(k.trim(), v.trim()))
-                    .collect();
-                if props.is_empty() {
-                    b.default_state.id
-                } else {
-                    b.from_properties(&props).to_state_id(b)
-                }
-            }
-            None => b.default_state.id,
-        }
-    } else {
-        pumpkin_data::BlockStateId::new_or_air(0)
-    };
-
+    let state_id = parse_block_state_id(&request.block_state);
     let flags = if request.apply_physics {
-        pumpkin::world::BlockFlags::NOTIFY_ALL
+        WitBlockFlags::NOTIFY_NEIGHBORS | WitBlockFlags::NOTIFY_LISTENERS
     } else {
-        pumpkin::world::BlockFlags::NOTIFY_LISTENERS
+        WitBlockFlags::NOTIFY_LISTENERS
     };
-    ensure_chunk_loaded(&world, &pos);
-    world.set_block_state(&pos, state_id, flags);
-
+    ensure_chunk_loaded(&world, request.x, request.z);
+    world.set_block_state(
+        WitBlockPos {
+            x: request.x,
+            y: request.y,
+            z: request.z,
+        },
+        state_id,
+        flags,
+    );
     Some(())
 }
 
 pub fn ffi_native_bridge_spawn_particle_impl(request: SpawnParticleRequest) -> Option<()> {
     let ctx = CALLBACK_CONTEXT.get()?;
-    let clean_name = request
-        .particle
-        .strip_prefix("minecraft:")
-        .unwrap_or(&request.particle)
-        .to_ascii_lowercase();
-    let particle = pumpkin_data::particle::Particle::from_name(&clean_name)
-        .unwrap_or(pumpkin_data::particle::Particle::Flame);
-    let position = Vector3::new(request.x, request.y, request.z);
-    let offset = Vector3::new(
-        request.offset_x as f32,
-        request.offset_y as f32,
-        request.offset_z as f32,
-    );
+    let particle = particle_from_name(&request.particle).unwrap_or(WitParticle::Flame);
+    let pos = (request.x, request.y, request.z);
+    let offset = (request.offset_x, request.offset_y, request.offset_z);
     let max_speed = request.extra as f32;
     let count = request.count;
     let force = request.force;
-    let particle_id = pumpkin_protocol::codec::var_int::VarInt(particle as i32);
 
     let maybe_uuid = request
         .world_uuid
         .as_ref()
         .and_then(|u| uuid::Uuid::parse_str(&u.value).ok());
-    let target_player = maybe_uuid.and_then(|u| ctx.plugin_context.server.get_player_by_uuid(u));
-    let world = find_world(request.world_uuid.as_ref());
-    let particle_data = request.data;
-
-    ctx.runtime.spawn(async move {
-        let packet = pumpkin_protocol::java::client::play::CParticle::new(
+    if let Some(uuid) = maybe_uuid
+        && let Some(player) = ctx.server.get_player_by_uuid(to_wit_uuid(uuid))
+    {
+        player.spawn_particle_raw(
+            particle,
             force,
-            false,
-            position,
+            pos,
             offset,
             max_speed,
             count,
-            particle_id,
-            &particle_data,
+            &request.data,
         );
-        if let Some(player) = target_player {
-            player.send_client_packet(&packet).await;
-        } else if let Some(w) = world {
-            for player in w.players.load().iter() {
-                player.send_client_packet(&packet).await;
-            }
-        }
-    });
+        return Some(());
+    }
+
+    if let Some(world) = find_world(request.world_uuid.as_ref()) {
+        world.spawn_particle_raw(
+            particle,
+            force,
+            pos,
+            offset,
+            max_speed,
+            count,
+            &request.data,
+        );
+    }
 
     Some(())
 }
 
 pub fn ffi_native_bridge_get_worlds_impl(_request: EmptyRequest) -> Option<GetWorldsResponse> {
     let ctx = CALLBACK_CONTEXT.get()?;
-    let worlds = ctx.plugin_context.server.worlds.load();
-    let world_uuids = worlds
-        .iter()
+    let world_uuids = ctx
+        .server
+        .get_all_worlds()
+        .into_iter()
         .map(|w| ProtoUuid {
-            value: w.uuid.to_string(),
+            value: from_wit_uuid(w.get_uuid()).to_string(),
         })
         .collect();
 
@@ -355,50 +310,43 @@ pub fn ffi_native_bridge_get_world_border_impl(
     request: GetWorldBorderRequest,
 ) -> Option<WorldBorderData> {
     let world = find_world(request.world_uuid.as_ref())?;
-
-    let wb = world
-        .worldborder
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let wb = world.get_world_border();
 
     Some(WorldBorderData {
-        center_x: wb.center_x,
-        center_z: wb.center_z,
-        size: wb.old_diameter,
-        target_size: wb.new_diameter,
-        speed: wb.speed,
-        warning_time: wb.warning_time,
-        warning_blocks: wb.warning_blocks,
-        damage_per_block: f64::from(wb.damage_per_block),
-        damage_buffer: f64::from(wb.buffer),
-        max_center_coordinate: wb.portal_teleport_boundary,
+        center_x: wb.get_center_x(),
+        center_z: wb.get_center_z(),
+        size: wb.get_diameter(),
+        target_size: wb.get_target_diameter(),
+        speed: wb.get_target_speed(),
+        warning_time: wb.get_warning_delay(),
+        warning_blocks: wb.get_warning_distance(),
+        damage_per_block: wb.get_damage_amount(),
+        damage_buffer: wb.get_damage_buffer(),
+        max_center_coordinate: wb.get_max_center_coordinate(),
     })
 }
 
 pub fn ffi_native_bridge_set_world_border_impl(request: SetWorldBorderRequest) -> Option<()> {
     let border_data = request.border?;
     let world = find_world(request.world_uuid.as_ref())?;
+    let wb = world.get_world_border();
 
-    let mut wb = world
-        .worldborder
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    wb.set_center(&world, border_data.center_x, border_data.center_z);
+    wb.set_center(border_data.center_x, border_data.center_z);
     let diameter = if border_data.target_size > 0.0 {
         border_data.target_size
     } else {
         border_data.size
     };
-    let speed = (border_data.speed > 0).then_some(border_data.speed);
+    let speed = (border_data.speed > 0).then_some(border_data.speed as u64);
     if diameter > 0.0 {
-        wb.set_diameter(&world, diameter, speed);
+        wb.set_diameter(diameter, speed);
     }
-    wb.set_warning_delay(&world, border_data.warning_time);
-    wb.set_warning_distance(&world, border_data.warning_blocks);
-    wb.damage_per_block = border_data.damage_per_block as f32;
-    wb.buffer = border_data.damage_buffer as f32;
+    wb.set_warning_delay(border_data.warning_time);
+    wb.set_warning_distance(border_data.warning_blocks);
+    wb.set_damage_amount(border_data.damage_per_block);
+    wb.set_damage_buffer(border_data.damage_buffer);
     if border_data.max_center_coordinate > 0 {
-        wb.portal_teleport_boundary = border_data.max_center_coordinate;
+        wb.set_max_center_coordinate(border_data.max_center_coordinate);
     }
 
     Some(())
@@ -410,48 +358,34 @@ pub fn ffi_native_bridge_get_world_info_impl(
     let ctx = CALLBACK_CONTEXT.get()?;
     let world = find_world(request.world_uuid.as_ref())?;
 
-    let min_height = world.dimension.min_y;
-    let height = world.dimension.height;
-    let max_height = min_height + height;
-    let logical_height = world.dimension.logical_height;
-    let sea_level = world.sea_level;
-    let dimension = world.dimension.minecraft_name.to_string();
+    let min_height = world.get_min_y();
+    let height = world.get_height() as i32;
+    let max_height = world.get_max_y();
+    let logical_height = world.get_logical_height() as i32;
+    let sea_level = world.get_sea_level();
+    let dimension = world.get_dimension();
+    let name = world.get_id();
+    let seed = world.get_seed();
+    let difficulty = match world.get_difficulty() {
+        WitWorldDifficulty::Peaceful => "Peaceful",
+        WitWorldDifficulty::Easy => "Easy",
+        WitWorldDifficulty::Normal => "Normal",
+        WitWorldDifficulty::Hard => "Hard",
+    }
+    .to_string();
+    let hardcore = ctx.server.is_hardcore();
+    let spawn = world.get_spawn_location();
+    let time = world.get_time_of_day() as i64;
+    let full_time = world.get_world_age();
+    let is_storm = world.is_raining();
+    let is_thundering = world.is_thundering();
+    let weather_duration = world.get_weather_duration();
+    let thunder_duration = world.get_thunder_duration();
+    let clear_weather_duration = world.get_clear_weather_duration();
 
-    let level_data = world.level_info.load();
-    let name = level_data.level_name.clone();
-    let seed = level_data.world_gen_settings.seed;
-    let difficulty = format!("{:?}", level_data.difficulty);
-    let hardcore = ctx.plugin_context.server.basic_config.hardcore;
-    let spawn_x = level_data.spawn_x;
-    let spawn_y = level_data.spawn_y;
-    let spawn_z = level_data.spawn_z;
-    let spawn_angle = level_data.spawn_yaw;
-
-    let (time, full_time) = {
-        let lt = world
-            .level_time
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (lt.time_of_day, lt.world_age)
-    };
-
-    let (is_storm, is_thundering, weather_duration, thunder_duration, clear_weather_duration) = {
-        let w = world
-            .weather
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            w.raining,
-            w.thundering,
-            w.rain_time,
-            w.thunder_time,
-            w.clear_weather_time,
-        )
-    };
-
-    let pvp = match world.get_game_rule(&GameRule::Pvp) {
-        GameRuleValue::Bool(val) => val,
-        GameRuleValue::Int(val) => val != 0,
+    let pvp = match world.get_game_rule(WitGameRule::Pvp) {
+        WitGameRuleValue::Bool(val) => val,
+        WitGameRuleValue::Int(val) => val != 0,
     };
 
     Some(GetWorldInfoResponse {
@@ -466,10 +400,10 @@ pub fn ffi_native_bridge_get_world_info_impl(
         difficulty,
         hardcore,
         pvp,
-        spawn_x,
-        spawn_y,
-        spawn_z,
-        spawn_angle,
+        spawn_x: spawn.pos.x,
+        spawn_y: spawn.pos.y,
+        spawn_z: spawn.pos.z,
+        spawn_angle: spawn.yaw,
         time,
         full_time,
         is_storm,
@@ -482,64 +416,42 @@ pub fn ffi_native_bridge_get_world_info_impl(
 
 pub fn ffi_native_bridge_set_world_time_impl(request: SetWorldTimeRequest) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-
-    let level_time = {
-        let mut lt = world
-            .level_time
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if request.time >= 0 {
-            lt.set_time(request.time);
-        }
-        if request.full_time >= 0 {
-            lt.world_age = request.full_time;
-        }
-        lt.clone()
-    };
-    level_time.send_time(&world);
+    if request.time >= 0 {
+        world.set_time_of_day(request.time as u64);
+    }
+    if request.full_time >= 0 {
+        world.set_world_age(request.full_time);
+    }
     Some(())
 }
 
 pub fn ffi_native_bridge_set_world_weather_impl(request: SetWorldWeatherRequest) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-
-    let mut w = world
-        .weather
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let clear_time = if request.clear_weather_duration > 0 {
-        request.clear_weather_duration
-    } else {
-        w.clear_weather_time
-    };
-    let rain_time = if request.weather_duration > 0 {
-        request.weather_duration
-    } else {
-        w.rain_time
-    };
-    w.set_weather_parameters(
-        &world,
-        clear_time,
-        rain_time,
-        request.storm,
-        request.thundering,
-    );
+    if request.clear_weather_duration > 0 {
+        world.set_clear_weather_duration(request.clear_weather_duration);
+    }
+    if request.weather_duration > 0 {
+        world.set_weather_duration(request.weather_duration);
+    }
+    world.set_raining(request.storm);
+    world.set_thundering(request.thundering);
     if request.thunder_duration > 0 {
-        w.thunder_time = request.thunder_duration;
+        world.set_thunder_duration(request.thunder_duration);
     }
     Some(())
 }
 
 pub fn ffi_native_bridge_set_world_spawn_impl(request: SetWorldSpawnRequest) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-
-    let mut level_data = (**world.level_info.load()).clone();
-    level_data.spawn_x = request.x;
-    level_data.spawn_y = request.y;
-    level_data.spawn_z = request.z;
-    level_data.spawn_yaw = request.angle;
-    world.level_info.store(Arc::new(level_data));
-
+    world.set_spawn_location(WitWorldSpawnLocation {
+        pos: WitBlockPos {
+            x: request.x,
+            y: request.y,
+            z: request.z,
+        },
+        yaw: request.angle,
+        pitch: 0.0,
+    });
     Some(())
 }
 
@@ -547,22 +459,19 @@ pub fn ffi_native_bridge_set_world_difficulty_impl(
     request: SetWorldDifficultyRequest,
 ) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-
     let diff = match request.difficulty.to_uppercase().as_str() {
-        "PEACEFUL" => pumpkin_util::Difficulty::Peaceful,
-        "EASY" => pumpkin_util::Difficulty::Easy,
-        "HARD" => pumpkin_util::Difficulty::Hard,
-        _ => pumpkin_util::Difficulty::Normal,
+        "PEACEFUL" => WitWorldDifficulty::Peaceful,
+        "EASY" => WitWorldDifficulty::Easy,
+        "HARD" => WitWorldDifficulty::Hard,
+        _ => WitWorldDifficulty::Normal,
     };
-
     world.set_difficulty(diff);
-
     Some(())
 }
 
 pub fn ffi_native_bridge_set_world_pvp_impl(request: SetWorldPvpRequest) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-    world.set_game_rule(&GameRule::Pvp, GameRuleValue::Bool(request.pvp));
+    world.set_game_rule(WitGameRule::Pvp, WitGameRuleValue::Bool(request.pvp));
     Some(())
 }
 
@@ -571,23 +480,23 @@ pub fn ffi_native_bridge_set_world_gamerule_impl(request: SetWorldGameruleReques
     let Some((rule, inverted)) = resolve_gamerule(&request.rule) else {
         return Some(());
     };
-    let current = world.get_game_rule(&rule);
+    let current = world.get_game_rule(rule);
     match current {
-        GameRuleValue::Bool(_) => {
+        WitGameRuleValue::Bool(_) => {
             if let Ok(mut b) = request.value.trim().to_ascii_lowercase().parse::<bool>() {
                 if inverted {
                     b = !b;
                 }
-                world.set_game_rule(&rule, GameRuleValue::Bool(b));
+                world.set_game_rule(rule, WitGameRuleValue::Bool(b));
             }
         }
-        GameRuleValue::Int(_) => {
-            if let Ok(i) = request.value.trim().parse::<i64>() {
-                world.set_game_rule(&rule, GameRuleValue::Int(i));
+        WitGameRuleValue::Int(_) => {
+            if let Ok(i) = request.value.trim().parse::<i32>() {
+                world.set_game_rule(rule, WitGameRuleValue::Int(i));
             } else if request.rule == "doFireTick"
                 && let Ok(b) = request.value.trim().to_ascii_lowercase().parse::<bool>()
             {
-                world.set_game_rule(&rule, GameRuleValue::Int(if b { 128 } else { 0 }));
+                world.set_game_rule(rule, WitGameRuleValue::Int(if b { 128 } else { 0 }));
             }
         }
     }
@@ -599,23 +508,22 @@ pub fn ffi_native_bridge_get_world_gamerules_impl(
 ) -> Option<GetWorldGamerulesResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
     let mut gamerules =
-        HashMap::with_capacity(GameRule::all().len() * 2 + LEGACY_GAMERULE_ALIASES.len());
-    for rule in GameRule::all() {
-        let key = rule.to_string();
-        let val = world.get_game_rule(rule).to_string();
-        let camel = snake_to_camel(&key);
+        HashMap::with_capacity(ALL_GAME_RULE.len() * 2 + LEGACY_GAMERULE_ALIASES.len());
+    for &(rule, key) in ALL_GAME_RULE {
+        let val = format_gamerule_value(world.get_game_rule(rule));
+        let camel = snake_to_camel(key);
         if camel != key {
             gamerules.entry(camel).or_insert_with(|| val.clone());
         }
-        gamerules.insert(key, val);
+        gamerules.insert(key.to_string(), val);
     }
-    for (alias, rule, inverted) in LEGACY_GAMERULE_ALIASES {
+    for &(alias, rule, inverted) in LEGACY_GAMERULE_ALIASES {
         let raw_val = world.get_game_rule(rule);
         let mapped = match raw_val {
-            GameRuleValue::Bool(b) if *inverted => (!b).to_string(),
-            other => other.to_string(),
+            WitGameRuleValue::Bool(b) if inverted => (!b).to_string(),
+            other => format_gamerule_value(other),
         };
-        gamerules.insert((*alias).to_string(), mapped);
+        gamerules.insert(alias.to_string(), mapped);
     }
     Some(GetWorldGamerulesResponse { gamerules })
 }
@@ -623,50 +531,51 @@ pub fn ffi_native_bridge_get_world_gamerules_impl(
 pub fn ffi_native_bridge_get_world_entities_impl(
     request: GetWorldEntitiesRequest,
 ) -> Option<GetWorldEntitiesResponse> {
+    let ctx = CALLBACK_CONTEXT.get()?;
     let world = find_world(request.world_uuid.as_ref())?;
+    let world_uuid = from_wit_uuid(world.get_uuid());
 
     let mut entities = Vec::new();
-    for p in world.players.load().iter() {
-        let pos = p.living_entity.entity.pos.load();
+    for p in ctx.server.get_all_players() {
+        if from_wit_uuid(p.get_world().get_uuid()) != world_uuid {
+            continue;
+        }
+        let (x, y, z) = p.get_position();
         entities.push(EntitySummaryProto {
             uuid: Some(ProtoUuid {
-                value: p.gameprofile.id.to_string(),
+                value: from_wit_uuid(p.get_id()).to_string(),
             }),
             entity_type: "player".to_string(),
-            x: pos.x,
-            y: pos.y,
-            z: pos.z,
-            yaw: p.living_entity.entity.yaw.load(),
-            pitch: p.living_entity.entity.pitch.load(),
+            x,
+            y,
+            z,
+            yaw: p.get_yaw(),
+            pitch: p.get_pitch(),
             is_player: true,
-            custom_name: p.gameprofile.name.clone(),
-            entity_id: p.living_entity.entity.entity_id,
+            custom_name: p.get_name(),
+            entity_id: p.as_entity().get_id() as i32,
         });
     }
 
-    for e in world.entities.load().iter() {
-        let base = e.get_entity();
-        let pos = base.pos.load();
-        let custom_name = base
-            .custom_name
-            .load()
-            .as_ref()
-            .as_ref()
-            .map(|c| c.clone().get_text())
+    for e in world.get_entities() {
+        let (x, y, z) = e.get_position();
+        let custom_name = e
+            .get_custom_name()
+            .map(|c| c.get_text())
             .unwrap_or_default();
         entities.push(EntitySummaryProto {
             uuid: Some(ProtoUuid {
-                value: base.entity_uuid.to_string(),
+                value: from_wit_uuid(e.get_uuid()).to_string(),
             }),
-            entity_type: base.entity_type.resource_name.to_string(),
-            x: pos.x,
-            y: pos.y,
-            z: pos.z,
-            yaw: base.yaw.load(),
-            pitch: base.pitch.load(),
+            entity_type: entity_type_to_name(e.get_type()).to_string(),
+            x,
+            y,
+            z,
+            yaw: e.get_yaw(),
+            pitch: e.get_pitch(),
             is_player: false,
             custom_name,
-            entity_id: base.entity_id,
+            entity_id: e.get_id() as i32,
         });
     }
 
@@ -676,7 +585,6 @@ pub fn ffi_native_bridge_get_world_entities_impl(
 pub fn ffi_native_bridge_spawn_world_entity_impl(
     request: SpawnWorldEntityRequest,
 ) -> Option<SpawnWorldEntityResponse> {
-    let ctx = CALLBACK_CONTEXT.get()?;
     let world = find_world(request.world_uuid.as_ref())?;
 
     let new_uuid = if let Some(ref u) = request.entity_uuid {
@@ -684,7 +592,8 @@ pub fn ffi_native_bridge_spawn_world_entity_impl(
     } else {
         uuid::Uuid::new_v4()
     };
-    let pos = Vector3::new(request.x, request.y, request.z);
+    let wit_uuid = to_wit_uuid(new_uuid);
+    let pos = (request.x, request.y, request.z);
 
     let Some(entity_type) = resolve_entity_type(&request.entity_type) else {
         return Some(SpawnWorldEntityResponse {
@@ -694,30 +603,31 @@ pub fn ffi_native_bridge_spawn_world_entity_impl(
         });
     };
 
-    let entity: Arc<dyn pumpkin::entity::EntityBase> = if entity_type.id
-        == pumpkin_data::entity::EntityType::ITEM.id
-        && request.item_stack.is_some()
-    {
-        let stack = super::itemstack::proto_item_to_pumpkin(request.item_stack.as_ref());
-        let base = pumpkin::entity::Entity::from_uuid(new_uuid, world.clone(), pos, entity_type);
-        Arc::new(pumpkin::entity::item::ItemEntity::new(base, stack))
-    } else if entity_type.id == pumpkin_data::entity::EntityType::EXPERIENCE_ORB.id
-        && request.experience > 0
-    {
-        let base = pumpkin::entity::Entity::from_uuid(new_uuid, world.clone(), pos, entity_type);
-        Arc::new(pumpkin::entity::experience_orb::ExperienceOrbEntity::new(
-            base,
+    let Some(entity) = (if entity_type == WitEntityType::Item && request.item_stack.is_some() {
+        if let Some(stack) = proto_item_to_wit(request.item_stack.as_ref()) {
+            world.spawn_item_with_uuid(pos, stack, wit_uuid, request.yaw, request.pitch)
+        } else {
+            world.spawn_entity_with_uuid(entity_type, pos, wit_uuid, request.yaw, request.pitch)
+        }
+    } else if entity_type == WitEntityType::ExperienceOrb && request.experience > 0 {
+        world.spawn_experience_orb_with_uuid(
+            pos,
             request.experience as u32,
-        ))
+            wit_uuid,
+            request.yaw,
+            request.pitch,
+        )
     } else {
-        pumpkin::entity::r#type::from_type(entity_type, pos, &world, new_uuid)
+        world.spawn_entity_with_uuid(entity_type, pos, wit_uuid, request.yaw, request.pitch)
+    }) else {
+        return Some(SpawnWorldEntityResponse {
+            entity_uuid: None,
+            success: false,
+            entity_id: -1,
+        });
     };
-    entity.get_entity().set_rotation(request.yaw, request.pitch);
-    let entity_id = entity.get_entity().entity_id;
 
-    let _enter = ctx.runtime.enter();
-    world.spawn_entity(entity);
-
+    let entity_id = entity.get_id() as i32;
     Some(SpawnWorldEntityResponse {
         entity_uuid: Some(ProtoUuid {
             value: new_uuid.to_string(),
@@ -731,49 +641,40 @@ pub fn ffi_native_bridge_create_world_explosion_impl(
     request: CreateWorldExplosionRequest,
 ) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-
-    let pos = Vector3::new(request.x, request.y, request.z);
-    let power = request.power;
     let interaction = if request.break_blocks {
-        pumpkin::world::ExplosionInteraction::Block
+        WitExplosionInteraction::Block
     } else {
-        pumpkin::world::ExplosionInteraction::None
+        WitExplosionInteraction::None
     };
-
-    world.explode(pos, power, interaction);
-
+    world.create_explosion(
+        (request.x, request.y, request.z),
+        request.power,
+        request.set_fire,
+        interaction,
+    );
     Some(())
 }
 
 pub fn ffi_native_bridge_play_world_sound_impl(request: PlayWorldSoundRequest) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-
-    let pos = Vector3::new(request.x, request.y, request.z);
+    let pos = (request.x, request.y, request.z);
     let category = resolve_sound_category(&request.category);
     if let Some(sound) = resolve_sound(&request.sound) {
         if request.seed != 0 {
-            let packet = pumpkin_protocol::java::client::play::CSoundEffect::new(
-                pumpkin_protocol::IdOr::Id(sound as u16),
+            world.play_sound_with_seed(
+                sound,
                 category,
-                &pos,
+                pos,
                 request.volume,
                 request.pitch,
                 request.seed,
             );
-            world.broadcast_packet_all(&packet);
         } else {
-            world.play_sound_raw(sound as u16, category, &pos, request.volume, request.pitch);
+            world.play_sound(sound, category, pos, request.volume, request.pitch);
         }
     } else if !request.sound.is_empty() {
-        world.play_custom_sound(
-            &request.sound,
-            category,
-            &pos,
-            request.volume,
-            request.pitch,
-        );
+        world.play_custom_sound(&request.sound, category, pos, request.volume, request.pitch);
     }
-
     Some(())
 }
 
@@ -781,16 +682,7 @@ pub fn ffi_native_bridge_set_chunk_force_loaded_impl(
     request: SetChunkForceLoadedRequest,
 ) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-
-    let coord = pumpkin_util::math::vector2::Vector2::new(request.x, request.z);
-    if let Ok(mut forced) = world.forced_chunks.lock() {
-        if request.forced {
-            forced.insert(coord);
-        } else {
-            forced.remove(&coord);
-        }
-    }
-
+    world.set_chunk_force_loaded(request.x, request.z, request.forced);
     Some(())
 }
 
@@ -798,56 +690,47 @@ pub fn ffi_native_bridge_get_force_loaded_chunks_impl(
     request: GetForceLoadedChunksRequest,
 ) -> Option<GetForceLoadedChunksResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
-
-    let mut chunks = Vec::new();
-    if let Ok(forced) = world.forced_chunks.lock() {
-        for coord in forced.iter() {
-            chunks.push(ChunkCoordProto {
-                x: coord.x,
-                z: coord.y,
-            });
-        }
-    }
-
+    let chunks = world
+        .get_force_loaded_chunks()
+        .into_iter()
+        .map(|(x, z)| ChunkCoordProto { x, z })
+        .collect();
     Some(GetForceLoadedChunksResponse { chunks })
 }
 
 pub fn ffi_native_bridge_save_world_impl(request: SaveWorldRequest) -> Option<()> {
-    let ctx = CALLBACK_CONTEXT.get()?;
     let world = find_world(request.world_uuid.as_ref())?;
-
-    ctx.runtime.spawn(async move {
-        let _ = world.save().await;
-    });
-
+    let _ = world.save();
     Some(())
 }
 
 pub fn ffi_native_bridge_get_biome_impl(request: GetBiomeRequest) -> Option<GetBiomeResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
-    let pos = BlockPos::new(request.x, request.y, request.z);
-    ensure_chunk_loaded(&world, &pos);
-    let biome = world.get_biome(&pos);
-    let name = if biome.registry_id.starts_with("minecraft:") {
-        biome.registry_id.to_string()
-    } else {
-        format!("minecraft:{}", biome.registry_id)
-    };
-    Some(GetBiomeResponse { biome: name })
+    ensure_chunk_loaded(&world, request.x, request.z);
+    let biome = world.get_biome(WitBlockPos {
+        x: request.x,
+        y: request.y,
+        z: request.z,
+    });
+    Some(GetBiomeResponse {
+        biome: format!("minecraft:{}", biome_to_name(biome)),
+    })
 }
 
 pub fn ffi_native_bridge_get_highest_block_y_impl(
     request: GetHighestBlockYRequest,
 ) -> Option<GetHighestBlockYResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
-    let pos = BlockPos::new(request.x, 0, request.z);
-    ensure_chunk_loaded(&world, &pos);
-    let hm = match request.heightmap {
-        1 => ChunkHeightmapType::MotionBlocking,
-        2 => ChunkHeightmapType::MotionBlockingNoLeaves,
-        _ => ChunkHeightmapType::WorldSurface,
+    ensure_chunk_loaded(&world, request.x, request.z);
+    let y = match request.heightmap {
+        1 => world.get_heightmap_height(WitHeightmapType::MotionBlocking, request.x, request.z),
+        2 => world.get_heightmap_height(
+            WitHeightmapType::MotionBlockingNoLeaves,
+            request.x,
+            request.z,
+        ),
+        _ => world.get_top_block_y(request.x, request.z),
     };
-    let y = world.get_heightmap_height(hm, request.x, request.z);
     Some(GetHighestBlockYResponse { y })
 }
 
@@ -855,10 +738,14 @@ pub fn ffi_native_bridge_get_light_level_impl(
     request: GetLightLevelRequest,
 ) -> Option<GetLightLevelResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
-    let pos = BlockPos::new(request.x, request.y, request.z);
-    ensure_chunk_loaded(&world, &pos);
-    let block_light = i32::from(world.get_block_light_level(&pos).unwrap_or(0));
-    let sky_light = i32::from(world.get_sky_light_level(&pos));
+    ensure_chunk_loaded(&world, request.x, request.z);
+    let pos = WitBlockPos {
+        x: request.x,
+        y: request.y,
+        z: request.z,
+    };
+    let block_light = i32::from(world.get_block_light(pos));
+    let sky_light = i32::from(world.get_sky_light(pos));
     Some(GetLightLevelResponse {
         block_light,
         sky_light,
@@ -866,25 +753,54 @@ pub fn ffi_native_bridge_get_light_level_impl(
 }
 
 pub fn ffi_native_bridge_strike_lightning_impl(request: StrikeLightningRequest) -> Option<()> {
-    let ctx = CALLBACK_CONTEXT.get()?;
     let world = find_world(request.world_uuid.as_ref())?;
-    let pos = Vector3::new(request.x, request.y, request.z);
-    let _enter = ctx.runtime.enter();
-    world.strike_lightning(pos, request.effect_only);
+    world.strike_lightning((request.x, request.y, request.z), request.effect_only);
     Some(())
+}
+
+/// Converts unnamed root compound NBT (`[0x0A, entries..., 0x00]`) returned by WIT
+/// into Java `NbtIo`-compatible named root compound NBT (`[0x0A, 0x00, 0x00, entries..., 0x00]`).
+fn unnamed_nbt_to_named(bytes: &[u8]) -> Vec<u8> {
+    if bytes.first() == Some(&0x0A) {
+        let mut out = Vec::with_capacity(bytes.len() + 2);
+        out.push(0x0A);
+        out.push(0x00);
+        out.push(0x00);
+        out.extend_from_slice(&bytes[1..]);
+        out
+    } else {
+        bytes.to_vec()
+    }
+}
+
+/// Converts Java `NbtIo` named root compound NBT (`[0x0A, hi, lo, name..., entries..., 0x00]`)
+/// into unnamed root compound NBT (`[0x0A, entries..., 0x00]`) expected by WIT.
+fn named_nbt_to_unnamed(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() >= 3 && bytes[0] == 0x0A {
+        let name_len = usize::from(u16::from_be_bytes([bytes[1], bytes[2]]));
+        if bytes.len() >= 3 + name_len {
+            let mut out = Vec::with_capacity(bytes.len() - 2 - name_len);
+            out.push(0x0A);
+            out.extend_from_slice(&bytes[3 + name_len..]);
+            return out;
+        }
+    }
+    bytes.to_vec()
 }
 
 pub fn ffi_native_bridge_get_block_entity_nbt_impl(
     request: GetBlockEntityNbtRequest,
 ) -> Option<GetBlockEntityNbtResponse> {
     let world = find_world(request.world_uuid.as_ref())?;
-    let pos = BlockPos::new(request.x, request.y, request.z);
-    ensure_chunk_loaded(&world, &pos);
-    if let Some(compound) = world.get_block_entity_nbt(&pos) {
-        let bytes = Nbt::new(String::new(), compound).write().to_vec();
+    ensure_chunk_loaded(&world, request.x, request.z);
+    if let Some(bytes) = world.get_block_entity_nbt(WitBlockPos {
+        x: request.x,
+        y: request.y,
+        z: request.z,
+    }) {
         Some(GetBlockEntityNbtResponse {
             exists: true,
-            nbt: bytes,
+            nbt: unnamed_nbt_to_named(&bytes),
         })
     } else {
         Some(GetBlockEntityNbtResponse {
@@ -898,27 +814,26 @@ pub fn ffi_native_bridge_set_block_entity_nbt_impl(
     request: SetBlockEntityNbtRequest,
 ) -> Option<()> {
     let world = find_world(request.world_uuid.as_ref())?;
-    let pos = BlockPos::new(request.x, request.y, request.z);
-    ensure_chunk_loaded(&world, &pos);
+    ensure_chunk_loaded(&world, request.x, request.z);
+    let pos = WitBlockPos {
+        x: request.x,
+        y: request.y,
+        z: request.z,
+    };
 
     if request.remove || request.nbt.is_empty() {
-        world.remove_block_entity(&pos);
+        world.remove_block_entity(pos);
         return Some(());
     }
 
-    let mut reader = NbtReadHelperJava::new(Cursor::new(request.nbt.as_slice()));
-    if let Ok(mut parsed) = Nbt::read(&mut reader) {
-        parsed.root_tag.put_int("x", request.x);
-        parsed.root_tag.put_int("y", request.y);
-        parsed.root_tag.put_int("z", request.z);
-        if let Some(block_entity) =
-            pumpkin::block::entities::block_entity_from_nbt(&parsed.root_tag)
-        {
-            world.add_block_entity(block_entity);
-        } else {
-            world.add_block_entity_nbt(pos, &parsed.root_tag);
-        }
+    let unnamed = named_nbt_to_unnamed(&request.nbt);
+    if let Err(e) = world.set_block_entity_nbt(pos, &unnamed) {
+        tracing::warn!(
+            "Failed to set block entity NBT at ({}, {}, {}): {e}",
+            pos.x,
+            pos.y,
+            pos.z
+        );
     }
-
     Some(())
 }

@@ -1,12 +1,8 @@
 #![allow(clippy::async_yields_async)]
 
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, OnceLock, atomic::Ordering};
 
-use pumpkin::plugin::player::player_login::PlayerLoginEvent;
-use pumpkin::plugin::{BoxFuture, Cancellable, Context, EventHandler, EventPriority};
-use pumpkin::server::Server;
-use pumpkin_api_macros::{plugin_impl, plugin_method};
-use pumpkin_util::text::TextComponent;
+use tokio::sync::{mpsc, oneshot};
 
 pub mod commands;
 pub mod config;
@@ -14,41 +10,36 @@ pub mod directories;
 pub mod events;
 pub mod java;
 pub mod proto;
-
-use directories::{get_base_directory, setup_directories};
-use tokio::sync::{mpsc, oneshot};
+pub mod wit;
 
 use crate::{
     config::patchbukkit::PatchBukkitConfig,
+    directories::{get_base_directory, setup_directories},
     java::{
         jvm::{commands::JvmCommand, worker::JvmWorker},
         resources::setup_resources,
     },
+    wit::{WitContext, WitEventPriority, WitEventType},
 };
 
-/// Refuses logins until the JVM and its plugins are ready (`block-joins-until-ready`).
-struct JoinGate;
+/// Reserved WIT event handler ID for the pre-ready login gate (`block-joins-until-ready`).
+pub const JOIN_GATE_HANDLER_ID: u32 = 1;
 
-impl EventHandler<PlayerLoginEvent> for JoinGate {
-    fn handle_blocking<'a>(
-        &'a self,
-        _server: &'a Arc<Server>,
-        event: &'a mut PlayerLoginEvent,
-    ) -> BoxFuture<'a, ()> {
-        if !crate::events::handler::JVM_READY.load(Ordering::Acquire) {
-            event.set_cancelled(true);
-            event.kick_message =
-                TextComponent::text("The server is still starting. Please rejoin in a moment.");
-        }
-        Box::pin(async {})
-    }
+static PLUGIN_INSTANCE: OnceLock<PatchBukkitPlugin> = OnceLock::new();
+
+pub fn init_plugin_instance() {
+    let _ = PLUGIN_INSTANCE.get_or_init(PatchBukkitPlugin::new);
 }
 
-pub async fn on_load_inner(plugin: &PatchBukkitPlugin, server: Arc<Context>) -> Result<(), String> {
-    server.init_log();
+pub fn on_load_wit(context: WitContext) -> Result<(), String> {
+    wit::init_wit_tracing();
     tracing::info!("Starting PatchBukkit");
 
-    let base = get_base_directory(&server)?;
+    let plugin = PLUGIN_INSTANCE.get_or_init(PatchBukkitPlugin::new);
+    let context = Arc::new(context);
+    let server = Arc::new(context.get_server());
+
+    let base = get_base_directory(&context)?;
     std::fs::create_dir_all(&base)
         .map_err(|e| format!("Failed to create PatchBukkit base directory: {e}"))?;
 
@@ -58,22 +49,24 @@ pub async fn on_load_inner(plugin: &PatchBukkitPlugin, server: Arc<Context>) -> 
         .map_err(|e| format!("Failed to setup PatchBukkit config: {e}"))?;
 
     if config.settings.block_joins_until_ready {
-        server.register_event::<PlayerLoginEvent, JoinGate>(
-            Arc::new(JoinGate),
-            EventPriority::Highest,
+        context.register_event(
+            JOIN_GATE_HANDLER_ID,
+            WitEventType::PlayerLogin,
+            WitEventPriority::Highest,
             true,
         );
     }
 
     // Setup directories
-    let dirs = setup_directories(&server, &config.plugins.directory)?;
+    let dirs = setup_directories(&context, &config.plugins.directory)?;
 
     // Manage embedded resources
     setup_resources(&dirs.jassets).map_err(|e| format!("Failed to setup resources: {e}"))?;
 
     let runtime_handle = plugin.runtime.handle().clone();
     let command_tx = plugin.command_tx.clone();
-    let server_clone = server.clone();
+    let context_clone = Arc::clone(&context);
+    let server_clone = Arc::clone(&server);
 
     // Run JVM initialization and Paper's native plugin bootstrap in a background task
     // on PatchBukkit's dedicated runtime so Pumpkin's main startup is never blocked.
@@ -88,7 +81,8 @@ pub async fn on_load_inner(plugin: &PatchBukkitPlugin, server: Arc<Context>) -> 
                 paper_runtime_path: dirs.paper_runtime.clone(),
                 plugins_dir: dirs.plugins.clone(),
                 respond_to: tx,
-                context: server_clone.clone(),
+                context: Arc::clone(&context_clone),
+                server: Arc::clone(&server_clone),
                 runtime_handle,
                 command_tx: command_tx.clone(),
                 config,
@@ -103,104 +97,84 @@ pub async fn on_load_inner(plugin: &PatchBukkitPlugin, server: Arc<Context>) -> 
             Ok(Ok(())) => {
                 crate::events::handler::JVM_READY.store(true, Ordering::Release);
 
-                crate::java::native_callbacks::events::register_single_event::<
-                    pumpkin::plugin::server::packet::PacketReceivedEvent,
-                >(
-                    &server_clone,
-                    &command_tx,
-                    pumpkin::plugin::EventPriority::Normal,
-                    false,
-                );
+                use crate::java::native_callbacks::events::register_wit_event;
 
-                crate::java::native_callbacks::events::register_single_event::<
-                    pumpkin::plugin::server::packet::PacketSentEvent,
-                >(
-                    &server_clone,
-                    &command_tx,
-                    pumpkin::plugin::EventPriority::Normal,
-                    true,
-                );
-
-                crate::java::native_callbacks::events::register_single_event::<
-                    pumpkin::plugin::server::server_tick_start::ServerTickStartEvent,
-                >(
-                    &server_clone,
-                    &command_tx,
-                    pumpkin::plugin::EventPriority::Normal,
+                // PacketReceivedEvent and PacketSentEvent are registered lazily when Java
+                // enables packet interception via `ffi_fast_set_packet_interception(1)` so
+                // normal gameplay avoids cross-ABI packet callbacks on every outbound packet.
+                register_wit_event(
+                    &context_clone,
+                    WitEventType::ServerTickStart,
+                    WitEventPriority::Normal,
                     false,
                 );
 
                 // Lifecycle & core bridge events that must always flow to the headless Paper
                 // server even before any plugin explicitly registers a listener for them.
-                crate::java::native_callbacks::events::register_single_event::<
-                    pumpkin::plugin::player::player_join::PlayerJoinEvent,
-                >(
-                    &server_clone,
-                    &command_tx,
-                    pumpkin::plugin::EventPriority::Normal,
+                register_wit_event(
+                    &context_clone,
+                    WitEventType::PlayerJoin,
+                    WitEventPriority::Normal,
                     true,
                 );
-                crate::java::native_callbacks::events::register_single_event::<
-                    pumpkin::plugin::player::player_leave::PlayerLeaveEvent,
-                >(
-                    &server_clone,
-                    &command_tx,
-                    pumpkin::plugin::EventPriority::Normal,
+                register_wit_event(
+                    &context_clone,
+                    WitEventType::PlayerLeave,
+                    WitEventPriority::Normal,
                     true,
                 );
-                crate::java::native_callbacks::events::register_single_event::<
-                    pumpkin::plugin::player::player_changed_world::PlayerChangedWorldEvent,
-                >(
-                    &server_clone,
-                    &command_tx,
-                    pumpkin::plugin::EventPriority::Normal,
+                register_wit_event(
+                    &context_clone,
+                    WitEventType::PlayerChangedWorld,
+                    WitEventPriority::Normal,
                     false,
                 );
-                crate::java::native_callbacks::events::register_single_event::<
-                    pumpkin::plugin::player::player_custom_payload::PlayerCustomPayloadEvent,
-                >(
-                    &server_clone,
-                    &command_tx,
-                    pumpkin::plugin::EventPriority::Normal,
+                register_wit_event(
+                    &context_clone,
+                    WitEventType::PlayerCustomPayload,
+                    WitEventPriority::Normal,
                     false,
                 );
-                crate::java::native_callbacks::events::register_single_event::<
-                    pumpkin::plugin::player::player_register_channel::PlayerRegisterChannelEvent,
-                >(
-                    &server_clone,
-                    &command_tx,
-                    pumpkin::plugin::EventPriority::Normal,
+                register_wit_event(
+                    &context_clone,
+                    WitEventType::PlayerRegisterChannel,
+                    WitEventPriority::Normal,
                     false,
                 );
-                crate::java::native_callbacks::events::register_single_event::<
-                    pumpkin::plugin::player::player_unregister_channel::PlayerUnregisterChannelEvent,
-                >(
-                    &server_clone,
-                    &command_tx,
-                    pumpkin::plugin::EventPriority::Normal,
+                register_wit_event(
+                    &context_clone,
+                    WitEventType::PlayerUnregisterChannel,
+                    WitEventPriority::Normal,
                     false,
                 );
-                crate::java::native_callbacks::events::register_single_event::<
-                    pumpkin::plugin::player::player_permission_check::PlayerPermissionCheckEvent,
-                >(
-                    &server_clone,
-                    &command_tx,
-                    pumpkin::plugin::EventPriority::Normal,
+                register_wit_event(
+                    &context_clone,
+                    WitEventType::PlayerPermissionCheck,
+                    WitEventPriority::Normal,
                     true,
                 );
-                crate::java::native_callbacks::events::register_single_event::<
-                    pumpkin::plugin::player::inventory_close::InventoryCloseEvent,
-                >(
-                    &server_clone,
-                    &command_tx,
-                    pumpkin::plugin::EventPriority::Normal,
+                register_wit_event(
+                    &context_clone,
+                    WitEventType::InventoryClose,
+                    WitEventPriority::Normal,
                     false,
                 );
 
                 // Players that joined before the Java plugins finished loading were sent the
                 // command tree without any Bukkit commands. Resend it so they get commands and
                 // suggestions without having to rejoin.
-                server_clone.reload_commands_for_everyone();
+                context_clone.reload_commands_for_everyone();
+
+                // Background watchdog that advances `CraftScheduler` only while a long
+                // synchronous command holds Pumpkin's root guest admission permit across tick
+                // boundaries.
+                tokio::spawn(async {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
+                    while crate::events::handler::JVM_READY.load(Ordering::Acquire) {
+                        interval.tick().await;
+                        crate::java::jvm::worker::tick_scheduler_if_command_stalled();
+                    }
+                });
 
                 tracing::info!("PatchBukkit background initialization complete");
             }
@@ -213,19 +187,19 @@ pub async fn on_load_inner(plugin: &PatchBukkitPlugin, server: Arc<Context>) -> 
     Ok(())
 }
 
-pub async fn on_unload_inner(
-    plugin: &PatchBukkitPlugin,
-    _server: Arc<Context>,
-) -> Result<(), String> {
+pub fn on_unload_wit(_context: WitContext) -> Result<(), String> {
     crate::events::handler::JVM_READY.store(false, Ordering::Release);
+    let Some(plugin) = PLUGIN_INSTANCE.get() else {
+        return Ok(());
+    };
+
     {
         let (tx, rx) = oneshot::channel();
         plugin
             .command_tx
-            .send(JvmCommand::DisableAllPlugins { respond_to: tx })
-            .await
+            .blocking_send(JvmCommand::DisableAllPlugins { respond_to: tx })
             .map_err(|e| format!("Failed to send command to disable all plugins: {e}"))?;
-        rx.await
+        rx.blocking_recv()
             .map_err(|e| format!("Unable to receive response from disable all plugins: {e}"))?
             .map_err(|e| format!("Failed to disable all plugins: {e}"))?;
     }
@@ -234,10 +208,9 @@ pub async fn on_unload_inner(
         let (tx, rx) = oneshot::channel();
         plugin
             .command_tx
-            .send(JvmCommand::Shutdown { respond_to: tx })
-            .await
+            .blocking_send(JvmCommand::Shutdown { respond_to: tx })
             .map_err(|e| format!("Failed to send command to shutdown: {e}"))?;
-        rx.await
+        rx.blocking_recv()
             .map_err(|e| format!("Unable to receive response from shutdown: {e}"))?
             .map_err(|e| format!("Failed to shutdown: {e}"))?;
     }
@@ -245,17 +218,6 @@ pub async fn on_unload_inner(
     Ok(())
 }
 
-#[plugin_method]
-async fn on_load(&self, server: Arc<Context>) -> Result<(), String> {
-    on_load_inner(self, server).await
-}
-
-#[plugin_method]
-async fn on_unload(&self, server: Arc<Context>) -> Result<(), String> {
-    on_unload_inner(self, server).await
-}
-
-#[plugin_impl]
 pub struct PatchBukkitPlugin {
     pub command_tx: mpsc::Sender<JvmCommand>,
     pub runtime: Arc<tokio::runtime::Runtime>,

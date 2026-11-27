@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use pumpkin::plugin::Context;
+use crate::wit::WitContext;
 
 pub struct PatchBukkitDirectories {
     pub base: PathBuf,
@@ -16,8 +16,8 @@ pub struct PatchBukkitDirectories {
     pub paper_runtime: PathBuf,
 }
 
-pub fn get_base_directory(server: &Context) -> Result<PathBuf, String> {
-    let data_folder = std::path::absolute(server.get_data_folder())
+pub fn get_base_directory(context: &WitContext) -> Result<PathBuf, String> {
+    let data_folder = std::path::absolute(PathBuf::from(context.get_data_folder()))
         .map_err(|_| "Failed to get absolute directory from relative")?;
     let server_root = data_folder
         .parent()
@@ -26,10 +26,10 @@ pub fn get_base_directory(server: &Context) -> Result<PathBuf, String> {
 }
 
 pub fn setup_directories(
-    server: &Context,
+    context: &WitContext,
     plugins_dir_name: &str,
 ) -> Result<PatchBukkitDirectories, String> {
-    let data_folder = std::path::absolute(server.get_data_folder())
+    let data_folder = std::path::absolute(PathBuf::from(context.get_data_folder()))
         .map_err(|_| "Failed to get absolute directory from relative")?;
     let server_root = data_folder
         .parent()

@@ -1,17 +1,16 @@
 mod common;
 
-use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::bot::BotClient;
-use patchbukkit::{
-    PatchBukkitPlugin, commands::SimpleCommandSender, directories::setup_directories,
-    java::jvm::commands::JvmCommand,
+use common::harness::{
+    TestServerHarness, ipc_tab_complete, ipc_trigger_console_command, stage_patchbukkit_plugin,
+    wait_for_patchbukkit_ready,
 };
-use pumpkin::{PumpkinServer, data::VanillaData, plugin::Context};
+use pumpkin::{PumpkinServer, data::VanillaData, plugin::loader::PluginLoader};
 use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
-use tokio::sync::oneshot;
+use pumpkin_wasm_host::WasmPluginLoader;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_fake_bot_join_and_interaction() {
@@ -21,7 +20,22 @@ async fn test_fake_bot_join_and_interaction() {
         .try_init();
     let temp_dir = tempfile::tempdir().expect("Failed to create tempdir");
     let prev_dir = std::env::current_dir().expect("Failed to get current dir");
+    let test_plugins_dir = TestServerHarness::resolve_test_plugins_dir(&prev_dir);
     std::env::set_current_dir(temp_dir.path()).expect("Failed to set current dir");
+
+    let _plugins_dir = stage_patchbukkit_plugin(
+        temp_dir.path(),
+        &prev_dir,
+        &test_plugins_dir,
+        &[
+            "ProtocolLib.jar",
+            "Veinminer.jar",
+            "WorldEdit.jar",
+            "GrimAC.jar",
+        ],
+    );
+    let protocollib_source = test_plugins_dir.join("ProtocolLib.jar");
+    let grim_source = test_plugins_dir.join("GrimAC.jar");
 
     let basic_config = BasicConfiguration {
         default_level_name: "test_bot_world".to_string(),
@@ -36,6 +50,10 @@ async fn test_fake_bot_join_and_interaction() {
     advanced_config.networking.bedrock.enabled = false;
     advanced_config.commands.use_console = false;
 
+    let wasm_loader = Arc::new(WasmPluginLoader::new(false));
+    let native_wit_loader = Arc::new(wasm_loader.native_wit_loader());
+    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = vec![wasm_loader, native_wit_loader];
+
     let vanilla_data = VanillaData::load();
     let telemetry_config = TelemetryConfig::default();
     let pumpkin_server = Arc::new(
@@ -44,7 +62,7 @@ async fn test_fake_bot_join_and_interaction() {
             advanced_config,
             telemetry_config,
             vanilla_data,
-            vec![],
+            plugin_loaders,
             false,
         )
         .await
@@ -60,106 +78,16 @@ async fn test_fake_bot_join_and_interaction() {
 
     println!("Pumpkin TCP server bound to ephemeral port: {server_addr}");
 
-    let metadata = pumpkin::plugin::PluginMetadata {
-        name: "patchbukkit".to_string(),
-        version: "0.1.0".to_string(),
-        authors: vec!["PumpkinMC".to_string()],
-        description: "PatchBukkit".to_string(),
-        dependencies: vec![],
-        permissions: vec![],
-    };
-
-    let handlers = Arc::clone(&pumpkin_server.server.plugin_manager.handlers);
-    let context = Arc::new(Context::new(
-        metadata,
-        pumpkin_server.server.clone(),
-        handlers,
-        Arc::clone(&pumpkin_server.server.plugin_manager),
-        Arc::clone(&pumpkin::LOGGER_IMPL),
-    ));
-
-    // Setup directories
-    let dirs = setup_directories(&context, "patchbukkit-plugins")
-        .expect("Failed to setup PatchBukkit directories");
-
-    // Copy test plugins if present
-    let test_plugins_dir = if prev_dir.join("java").exists() {
-        prev_dir
-            .join("java")
-            .join("patchbukkit")
-            .join("build")
-            .join("test-plugins")
-    } else if let Some(parent) = prev_dir.parent() {
-        parent
-            .join("java")
-            .join("patchbukkit")
-            .join("build")
-            .join("test-plugins")
-    } else {
-        std::path::PathBuf::from("java/patchbukkit/build/test-plugins")
-    };
-
-    let protocollib_source = test_plugins_dir.join("ProtocolLib.jar");
-    if protocollib_source.exists() {
-        let _ = fs::copy(&protocollib_source, dirs.plugins.join("ProtocolLib.jar"));
-    }
-
-    let veinminer_source = test_plugins_dir.join("Veinminer.jar");
-    if veinminer_source.exists() {
-        let _ = fs::copy(&veinminer_source, dirs.plugins.join("Veinminer.jar"));
-    }
-
-    let we_source = test_plugins_dir.join("WorldEdit.jar");
-    if we_source.exists() {
-        let _ = fs::copy(&we_source, dirs.plugins.join("WorldEdit.jar"));
-    }
-
-    let grim_source = test_plugins_dir.join("GrimAC.jar");
-    if grim_source.exists() {
-        let _ = fs::copy(&grim_source, dirs.plugins.join("GrimAC.jar"));
-    }
-
-    let plugin = PatchBukkitPlugin::new();
-    patchbukkit::on_load_inner(&plugin, context.clone())
-        .await
-        .expect("Failed to on_load PatchBukkit");
-
-    // Wait for JVM initialization
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let (tx, rx) = oneshot::channel();
-        if plugin
-            .command_tx
-            .send(JvmCommand::TriggerCommand {
-                full_command: "version".to_string(),
-                command_sender: SimpleCommandSender::Console,
-                respond_to: tx,
-            })
-            .await
-            .is_ok()
-            && let Ok(res) = rx.await
-            && res.is_ok()
-        {
-            break;
-        }
-    }
+    pumpkin_server.init_plugins().await;
+    wait_for_patchbukkit_ready(&pumpkin_server).await;
 
     // Wait for ProtocolLib to finish initializing if present
     if protocollib_source.exists() {
         for _ in 0..150 {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let (tx, rx) = oneshot::channel();
-            if plugin
-                .command_tx
-                .send(JvmCommand::TriggerCommand {
-                    full_command: "protocol".to_string(),
-                    command_sender: SimpleCommandSender::Console,
-                    respond_to: tx,
-                })
+            if ipc_trigger_console_command(&pumpkin_server, "protocol")
                 .await
                 .is_ok()
-                && let Ok(res) = rx.await
-                && res.is_ok()
             {
                 println!("ProtocolLib command responded successfully!");
                 break;
@@ -270,22 +198,8 @@ async fn test_fake_bot_join_and_interaction() {
         "GrimAC command produced no chat output for the player"
     );
     for input in ["grimac ", "grimac h", "grim ", "grim help ", "/grim "] {
-        let (tx, rx) = oneshot::channel();
-        plugin
-            .command_tx
-            .send(JvmCommand::GetCommandTabComplete {
-                command_sender: SimpleCommandSender::Console,
-                full_command: input.to_string(),
-                respond_to: tx,
-                location: None,
-            })
-            .await
-            .unwrap();
-        let res = rx.await.unwrap();
-        println!(
-            "TABCOMPLETE {input:?} -> {:?}",
-            res.map(|v| v.into_iter().map(|s| s.suggestion).collect::<Vec<_>>())
-        );
+        let res = ipc_tab_complete(&pumpkin_server, input).await;
+        println!("TABCOMPLETE {input:?} -> {res:?}");
     }
     {
         let server = &pumpkin_server.server;
@@ -307,17 +221,7 @@ async fn test_fake_bot_join_and_interaction() {
         }
     }
     for cmd in ["grim verbose"] {
-        let (tx, rx) = oneshot::channel();
-        plugin
-            .command_tx
-            .send(JvmCommand::TriggerCommand {
-                full_command: cmd.to_string(),
-                command_sender: SimpleCommandSender::Console,
-                respond_to: tx,
-            })
-            .await
-            .unwrap();
-        let _ = rx.await;
+        let _ = ipc_trigger_console_command(&pumpkin_server, cmd).await;
     }
     for cmd in ["/wand", "/pos1"] {
         let before = bot.system_chats.load(std::sync::atomic::Ordering::Relaxed);
@@ -329,49 +233,17 @@ async fn test_fake_bot_join_and_interaction() {
     }
     for cmd in ["//wand", "/pos1"] {
         println!("=== console sends {cmd:?} ===");
-        let (tx, rx) = oneshot::channel();
-        plugin
-            .command_tx
-            .send(JvmCommand::TriggerCommand {
-                full_command: cmd.to_string(),
-                command_sender: SimpleCommandSender::Console,
-                respond_to: tx,
-            })
-            .await
-            .unwrap();
-        let _ = rx.await;
+        let _ = ipc_trigger_console_command(&pumpkin_server, cmd).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     println!("BOT SERVER POS: {:?}", bot.server_pos.lock().unwrap());
     println!("=== LEGIT: standing still for 60 ticks ===");
     bot.legit_ticks(60, 0.0).await.unwrap();
-    {
-        let (tx, rx) = oneshot::channel();
-        plugin
-            .command_tx
-            .send(JvmCommand::TriggerCommand {
-                full_command: "pbdebug grim TestBot_1".to_string(),
-                command_sender: SimpleCommandSender::Console,
-                respond_to: tx,
-            })
-            .await
-            .unwrap();
-        let _ = rx.await;
-    }
+    let _ = ipc_trigger_console_command(&pumpkin_server, "pbdebug grim TestBot_1").await;
     println!("=== LEGIT: walking 0.2158 b/t for 60 ticks ===");
     bot.legit_ticks(60, 0.2158).await.unwrap();
     for cmd in ["pbdebug grim TestBot_1"] {
-        let (tx, rx) = oneshot::channel();
-        plugin
-            .command_tx
-            .send(JvmCommand::TriggerCommand {
-                full_command: cmd.to_string(),
-                command_sender: SimpleCommandSender::Console,
-                respond_to: tx,
-            })
-            .await
-            .unwrap();
-        let _ = rx.await;
+        let _ = ipc_trigger_console_command(&pumpkin_server, cmd).await;
     }
     println!("=== LEGIT done ===");
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -451,17 +323,7 @@ async fn test_fake_bot_join_and_interaction() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     for cmd in ["grim profile TestBot_1", "grim brands", "grim perf"] {
         println!("=== {cmd} ===");
-        let (tx, rx) = oneshot::channel();
-        plugin
-            .command_tx
-            .send(JvmCommand::TriggerCommand {
-                full_command: cmd.to_string(),
-                command_sender: SimpleCommandSender::Console,
-                respond_to: tx,
-            })
-            .await
-            .unwrap();
-        let _ = rx.await;
+        let _ = ipc_trigger_console_command(&pumpkin_server, cmd).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     println!("Verify server is still responsive after commands...");
@@ -479,11 +341,12 @@ async fn test_fake_bot_join_and_interaction() {
     let _ = server_task.await;
 
     // Gracefully unload PatchBukkit
-    let _ = patchbukkit::on_unload_inner(&plugin, context.clone()).await;
+    let _ = pumpkin_server
+        .server
+        .plugin_manager
+        .unload_all_plugins()
+        .await;
 
     // Restore working directory
     let _ = std::env::set_current_dir(prev_dir);
-    tokio::task::spawn_blocking(move || drop(plugin))
-        .await
-        .unwrap();
 }
