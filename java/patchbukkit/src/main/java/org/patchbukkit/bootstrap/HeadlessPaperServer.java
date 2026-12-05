@@ -126,6 +126,19 @@ public final class HeadlessPaperServer {
                 .method(ElementMatchers.named("isTickThread"))
                 .intercept(MethodDelegation.to(TickThreadInterceptor.class))
         );
+        // Packet handlers call PacketUtils.ensureRunningOnSameThread, which asks the server's
+        // PacketProcessor whether this is the thread Paper booted on. PatchBukkit's primary
+        // thread is its JVM worker instead, so without this every packet handled there (such as
+        // the container close CraftPlayer.openInventory sends when another inventory is open) is
+        // requeued, and processQueuedPackets keeps handling and requeueing it forever.
+        // Paper's own MinecraftServer.isSameThread() answers with TickThread.isTickThread().
+        BridgePatcher.register(
+            net.minecraft.network.PacketProcessor.class,
+            "HeadlessPaperServer",
+            builder -> builder
+                .method(ElementMatchers.named("isSameThread"))
+                .intercept(MethodDelegation.to(TickThreadInterceptor.class))
+        );
     }
 
     private static boolean isInternalHostVmArg(String arg) {

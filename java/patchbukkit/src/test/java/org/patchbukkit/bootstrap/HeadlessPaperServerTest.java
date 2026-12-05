@@ -198,6 +198,37 @@ public class HeadlessPaperServerTest {
     }
 
     @Test
+    void packetProcessorTreatsPatchBukkitPrimaryThreadAsSameThread() throws Exception {
+        // Packet handlers run inline only when PacketProcessor.isSameThread() holds; otherwise
+        // they requeue themselves. On PatchBukkit's primary thread (not the thread Paper booted
+        // on) a requeued packet would be requeued again by processQueuedPackets, forever.
+        boolean[] result = new boolean[2];
+        Thread previousMain = HeadlessPaperServer.getMainThread();
+        Thread thread = new Thread(() -> {
+            Boolean prev = HeadlessPaperServer.enterPrimaryThread();
+            try {
+                result[0] = server.packetProcessor().isSameThread();
+            } finally {
+                HeadlessPaperServer.restoreThreadState(prev);
+            }
+            prev = HeadlessPaperServer.enterAsyncThread();
+            try {
+                result[1] = server.packetProcessor().isSameThread();
+            } finally {
+                HeadlessPaperServer.restoreThreadState(prev);
+            }
+        }, "PatchBukkit-test-primary");
+        try {
+            thread.start();
+            thread.join();
+        } finally {
+            HeadlessPaperServer.setMainThread(previousMain);
+        }
+        assertTrue(result[0], "PatchBukkit's primary thread must count as the packet processor's thread");
+        assertFalse(result[1], "An async thread must not count as the packet processor's thread");
+    }
+
+    @Test
     void allPaperFilesStayInsideRoot() {
         for (String file : new String[] {"server.properties", "bukkit.yml", "commands.yml", "spigot.yml", "config"}) {
             assertTrue(Files.exists(root.resolve(file)), file + " should be created under the PatchBukkit root");
