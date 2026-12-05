@@ -43,14 +43,16 @@ pub(crate) fn register_single_event<E>(
         }
     }
 
-    plugin_context.register_event::<E, PatchBukkitEventHandler<E>>(
-        Arc::new(PatchBukkitEventHandler::new(
-            String::new(),
-            command_tx.clone(),
-        )),
-        priority,
-        blocking,
-    );
+    let handler = Arc::new(PatchBukkitEventHandler::new(
+        String::new(),
+        command_tx.clone(),
+    ));
+    if blocking {
+        plugin_context.register_event_blocking::<E, PatchBukkitEventHandler<E>>(handler, priority);
+    } else {
+        plugin_context
+            .register_event_nonblocking::<E, PatchBukkitEventHandler<E>>(handler, priority);
+    }
 }
 
 macro_rules! register_bukkit_events {
@@ -330,8 +332,7 @@ pub fn ffi_native_bridge_register_event_impl(request: RegisterEventRequest) -> O
             pumpkin::plugin::player::player_register_channel::PlayerRegisterChannelEvent,
             pumpkin::plugin::player::player_unregister_channel::PlayerUnregisterChannelEvent,
         ],
-        "org.bukkit.event.player.PlayerCommandPreprocessEvent"
-        | "org.bukkit.event.player.PlayerCommandSendEvent" => [pumpkin::plugin::player::player_command_send::PlayerCommandSendEvent],
+        "org.bukkit.event.player.PlayerCommandPreprocessEvent" => [pumpkin::plugin::player::player_command_preprocess::PlayerCommandPreprocessEvent],
         "org.bukkit.event.player.PlayerCustomPayloadEvent" => [pumpkin::plugin::player::player_custom_payload::PlayerCustomPayloadEvent],
         "io.papermc.paper.event.player.PlayerCustomClickEvent" => [pumpkin::plugin::dialog::dialog_click_action::DialogClickActionEvent],
         "org.bukkit.event.player.PlayerDropItemEvent" => [pumpkin::plugin::player::player_drop_item::PlayerDropItemEvent],

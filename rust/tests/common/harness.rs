@@ -154,13 +154,9 @@ impl TestServerHarness {
             permissions: vec![],
         };
 
-        let handlers = Arc::new(arc_swap::ArcSwap::from_pointee(
-            std::collections::HashMap::new(),
-        ));
         let context = Arc::new(Context::new(
             metadata,
             pumpkin_server.server.clone(),
-            handlers,
             Arc::clone(&pumpkin_server.server.plugin_manager),
             Arc::clone(&pumpkin::LOGGER_IMPL),
         ));

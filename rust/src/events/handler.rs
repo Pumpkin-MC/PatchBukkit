@@ -1,5 +1,5 @@
 #![allow(clippy::all)]
-use pumpkin::plugin::{BoxFuture, EventHandler, Payload};
+use pumpkin::plugin::{BoxFuture, EventRoHandler, EventRwHandler, Payload};
 use pumpkin::server::Server;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -2534,43 +2534,13 @@ impl PatchBukkitEvent for pumpkin::plugin::player::player_chat::PlayerChatEvent 
     }
 }
 
+// Pumpkin fires `PlayerCommandPreprocessEvent` when a player runs a command, with the
+// command's leading slash stripped (its `PlayerCommandSendEvent` is now the command-list
+// event). It travels as `PlayerCommandSend` because that is the bridge message whose Java
+// side restores the slash, so `//wand` stays `//wand`.
 impl PatchBukkitEvent
     for pumpkin::plugin::player::player_command_preprocess::PlayerCommandPreprocessEvent
 {
-    fn to_payload(&self, server: Arc<Server>) -> JvmEventPayload {
-        JvmEventPayload {
-            event: Event {
-                data: Some(Data::PlayerCommandPreprocess(
-                    PlayerCommandPreprocessEvent {
-                        player_uuid: Some(Uuid {
-                            value: self.player.gameprofile.id.to_string(),
-                        }),
-                        command: self.command.clone(),
-                    },
-                )),
-            },
-            context: EventContext {
-                server,
-                player: Some(self.player.clone()),
-            },
-        }
-    }
-
-    fn apply_modifications(&mut self, _server: &Arc<Server>, data: Data) -> Option<()> {
-        if let Data::PlayerCommandPreprocess(ev) = data {
-            if !ev.command.is_empty() {
-                self.command = ev.command;
-            }
-        }
-        Some(())
-    }
-
-    fn set_cancelled(&mut self, cancelled: bool) {
-        pumpkin::plugin::Cancellable::set_cancelled(self, cancelled);
-    }
-}
-
-impl PatchBukkitEvent for pumpkin::plugin::player::player_command_send::PlayerCommandSendEvent {
     fn to_payload(&self, server: Arc<Server>) -> JvmEventPayload {
         JvmEventPayload {
             event: Event {
@@ -5019,7 +4989,7 @@ impl<E: PatchBukkitEvent> PatchBukkitEventHandler<E> {
     }
 }
 
-impl<E> EventHandler<E> for PatchBukkitEventHandler<E>
+impl<E> EventRoHandler<E> for PatchBukkitEventHandler<E>
 where
     E: PatchBukkitEvent + Payload + 'static,
 {
@@ -5043,12 +5013,13 @@ where
         let _ = crate::java::jvm::worker::fire_event_direct(payload, self.plugin_name.clone());
         Box::pin(async {})
     }
+}
 
-    fn handle_blocking<'a>(
-        &'a self,
-        server: &'a Arc<Server>,
-        event: &'a mut E,
-    ) -> BoxFuture<'a, ()> {
+impl<E> EventRwHandler<E> for PatchBukkitEventHandler<E>
+where
+    E: PatchBukkitEvent + Payload + 'static,
+{
+    fn handle<'a>(&'a self, server: &'a Arc<Server>, event: &'a mut E) -> BoxFuture<'a, ()> {
         if !JVM_READY.load(std::sync::atomic::Ordering::Acquire)
             || !event.should_dispatch()
             || crate::java::native_callbacks::utils::is_in_native_bridge_write()

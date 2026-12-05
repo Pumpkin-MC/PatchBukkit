@@ -11,14 +11,14 @@ build = "build/main.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-pumpkin = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", tag = "0.2.2+26.3-26.60", package = "pumpkin-core" }
-pumpkin-data = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", tag = "0.2.2+26.3-26.60", package = "pumpkin-data" }
-pumpkin-protocol = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", tag = "0.2.2+26.3-26.60", package = "pumpkin-protocol" }
-pumpkin-util = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", tag = "0.2.2+26.3-26.60", package = "pumpkin-util" }
-pumpkin-config = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", tag = "0.2.2+26.3-26.60", package = "pumpkin-config" }
-pumpkin-nbt = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", tag = "0.2.2+26.3-26.60", package = "pumpkin-nbt" }
-pumpkin-world = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", tag = "0.2.2+26.3-26.60", package = "pumpkin-world" }
-pumpkin-api-macros = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", tag = "0.2.2+26.3-26.60", package = "pumpkin-api-macros" }
+pumpkin = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", rev = "ffd5fbe54dff4dbce2e38322b848da77e6eeb9d8", package = "pumpkin-core" }
+pumpkin-data = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", rev = "ffd5fbe54dff4dbce2e38322b848da77e6eeb9d8", package = "pumpkin-data" }
+pumpkin-protocol = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", rev = "ffd5fbe54dff4dbce2e38322b848da77e6eeb9d8", package = "pumpkin-protocol" }
+pumpkin-util = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", rev = "ffd5fbe54dff4dbce2e38322b848da77e6eeb9d8", package = "pumpkin-util" }
+pumpkin-config = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", rev = "ffd5fbe54dff4dbce2e38322b848da77e6eeb9d8", package = "pumpkin-config" }
+pumpkin-nbt = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", rev = "ffd5fbe54dff4dbce2e38322b848da77e6eeb9d8", package = "pumpkin-nbt" }
+pumpkin-world = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", rev = "ffd5fbe54dff4dbce2e38322b848da77e6eeb9d8", package = "pumpkin-world" }
+pumpkin-api-macros = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", rev = "ffd5fbe54dff4dbce2e38322b848da77e6eeb9d8", package = "pumpkin-api-macros" }
 
 tokio = "1"
 tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes"] }

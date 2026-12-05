@@ -74,9 +74,11 @@ fn pumpkin_item_to_proto(stack: &PumpkinItemStack) -> ProtoItemStack {
             .map(|c| Nbt::new(String::new(), c.data.clone()).write().to_vec())
             .unwrap_or_default();
 
-        let mut item_compound = pumpkin_nbt::compound::NbtCompound::new();
-        stack.write_item_stack(&mut item_compound);
-        let item_nbt = Nbt::new(String::new(), item_compound).write().to_vec();
+        // `None` for counts vanilla cannot save; the other fields still describe the stack.
+        let item_nbt = stack
+            .to_nbt()
+            .map(|compound| Nbt::new(String::new(), compound).write().to_vec())
+            .unwrap_or_default();
 
         ProtoItemStack {
             r#type,

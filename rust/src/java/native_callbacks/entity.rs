@@ -1365,9 +1365,11 @@ pub fn ffi_native_bridge_get_entity_metadata_impl(request: Uuid) -> Option<Entit
     let target_uuid = uuid::Uuid::parse_str(&request.value).ok()?;
     let entity = find_entity_arc(target_uuid)?;
     let base = entity.get_entity();
-    let fall_distance = entity
-        .get_living_entity()
-        .map_or(0.0, |l| l.fall_distance.load());
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Bukkit's fall distance is a float"
+    )]
+    let fall_distance = base.fall_distance.load() as f32;
     let scoreboard_tags = base
         .scoreboard_tags
         .lock()
@@ -1441,10 +1443,8 @@ pub fn ffi_native_bridge_set_entity_metadata_impl(request: SetEntityMetadataRequ
     if let Some(invulnerable) = request.invulnerable {
         base.set_invulnerable(invulnerable);
     }
-    if let Some(fall_distance) = request.fall_distance
-        && let Some(living) = entity.get_living_entity()
-    {
-        living.fall_distance.store(fall_distance);
+    if let Some(fall_distance) = request.fall_distance {
+        base.fall_distance.store(f64::from(fall_distance));
     }
     if let Some(swimming) = request.swimming {
         base.set_swimming(swimming);
@@ -1496,6 +1496,7 @@ pub fn ffi_native_bridge_get_entity_passengers_impl(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
+        .and_then(std::sync::Weak::upgrade)
         .map(|v| Uuid {
             value: v.get_entity().entity_uuid.to_string(),
         });

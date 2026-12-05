@@ -89,11 +89,9 @@ async fn test_live_player_and_pumpkin_state_coverage() {
         permissions: vec![],
     };
 
-    let handlers = Arc::clone(&pumpkin_server.server.plugin_manager.handlers);
     let context = Arc::new(Context::new(
         metadata,
         pumpkin_server.server.clone(),
-        handlers,
         Arc::clone(&pumpkin_server.server.plugin_manager),
         Arc::clone(&pumpkin::LOGGER_IMPL),
     ));

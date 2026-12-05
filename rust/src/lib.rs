@@ -3,7 +3,7 @@
 use std::sync::{Arc, atomic::Ordering};
 
 use pumpkin::plugin::player::player_login::PlayerLoginEvent;
-use pumpkin::plugin::{BoxFuture, Cancellable, Context, EventHandler, EventPriority};
+use pumpkin::plugin::{BoxFuture, Cancellable, Context, EventPriority, EventRwHandler};
 use pumpkin::server::Server;
 use pumpkin_api_macros::{plugin_impl, plugin_method};
 use pumpkin_util::text::TextComponent;
@@ -29,8 +29,8 @@ use crate::{
 /// Refuses logins until the JVM and its plugins are ready (`block-joins-until-ready`).
 struct JoinGate;
 
-impl EventHandler<PlayerLoginEvent> for JoinGate {
-    fn handle_blocking<'a>(
+impl EventRwHandler<PlayerLoginEvent> for JoinGate {
+    fn handle<'a>(
         &'a self,
         _server: &'a Arc<Server>,
         event: &'a mut PlayerLoginEvent,
@@ -58,10 +58,9 @@ pub async fn on_load_inner(plugin: &PatchBukkitPlugin, server: Arc<Context>) -> 
         .map_err(|e| format!("Failed to setup PatchBukkit config: {e}"))?;
 
     if config.settings.block_joins_until_ready {
-        server.register_event::<PlayerLoginEvent, JoinGate>(
+        server.register_event_blocking::<PlayerLoginEvent, JoinGate>(
             Arc::new(JoinGate),
             EventPriority::Highest,
-            true,
         );
     }
 
