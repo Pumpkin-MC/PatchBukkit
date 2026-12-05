@@ -27,7 +27,6 @@ serde_json = "1.0"
 
 rand = { version = "0.10.3", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 prost = "0.14"
-bytes = "1.12"
 time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing"] }
 
 toml = { version = "1.1", default-features = false, features = ["parse", "display", "serde"] }

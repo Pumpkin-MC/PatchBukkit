@@ -2590,7 +2590,6 @@ version = "0.2.2"
 dependencies = [
  "anyhow",
  "arc-swap",
- "bytes",
  "env_logger",
  "glob",
  "jni",
