@@ -1,16 +1,15 @@
 use std::{
     cell::Cell,
     collections::HashMap,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{LazyLock, Mutex},
 };
 
 use anyhow::Result;
 use jni::Env;
 use prost::Message;
-use pumpkin::{entity::player::Player, server::Server};
 
 use crate::{
-    events::handler::JvmEventPayload,
+    events::handler::{JvmEventPayload, PlayerMeta},
     java::native_callbacks::fast_path::try_dispatch_packet_upcall,
     proto::patchbukkit::events::{FireEventResponse, event::Data},
 };
@@ -54,7 +53,7 @@ impl EventManager {
         plugin_name: String,
     ) -> Result<FireEventResponse> {
         if let Some(ref player) = payload.context.player
-            && let Err(e) = Self::ensure_player_registered(env, player, &payload.context.server)
+            && let Err(e) = Self::ensure_player_registered(env, player)
         {
             if env.exception_check() {
                 env.exception_describe();
@@ -65,7 +64,7 @@ impl EventManager {
 
         let is_player_leave = matches!(payload.event.data, Some(Data::PlayerLeave(_)));
         let leave_player_uuid = if is_player_leave {
-            payload.context.player.as_ref().map(|p| p.gameprofile.id)
+            payload.context.player.as_ref().map(|p| p.uuid)
         } else {
             None
         };
@@ -79,17 +78,11 @@ impl EventManager {
         // Bypasses Protobuf serialization, JNI `JByteArray` allocation, and Java Protobuf decoding.
         match payload.event.data {
             Some(Data::PacketReceived(ref pkt)) => {
-                if let Some(uuid) = payload
-                    .context
-                    .player
-                    .as_ref()
-                    .map(|p| p.gameprofile.id)
-                    .or_else(|| {
-                        pkt.player_uuid
-                            .as_ref()
-                            .and_then(|u| uuid::Uuid::parse_str(&u.value).ok())
-                    })
-                    && try_dispatch_packet_upcall(uuid, pkt.packet_id, &pkt.payload, false)
+                if let Some(uuid) = payload.context.player.as_ref().map(|p| p.uuid).or_else(|| {
+                    pkt.player_uuid
+                        .as_ref()
+                        .and_then(|u| uuid::Uuid::parse_str(&u.value).ok())
+                }) && try_dispatch_packet_upcall(uuid, pkt.packet_id, &pkt.payload, false)
                 {
                     if env.exception_check() {
                         env.exception_describe();
@@ -102,17 +95,11 @@ impl EventManager {
                 }
             }
             Some(Data::PacketSent(ref pkt)) => {
-                if let Some(uuid) = payload
-                    .context
-                    .player
-                    .as_ref()
-                    .map(|p| p.gameprofile.id)
-                    .or_else(|| {
-                        pkt.player_uuid
-                            .as_ref()
-                            .and_then(|u| uuid::Uuid::parse_str(&u.value).ok())
-                    })
-                    && try_dispatch_packet_upcall(uuid, pkt.packet_id, &pkt.payload, true)
+                if let Some(uuid) = payload.context.player.as_ref().map(|p| p.uuid).or_else(|| {
+                    pkt.player_uuid
+                        .as_ref()
+                        .and_then(|u| uuid::Uuid::parse_str(&u.value).ok())
+                }) && try_dispatch_packet_upcall(uuid, pkt.packet_id, &pkt.payload, true)
                 {
                     if env.exception_check() {
                         env.exception_describe();
@@ -152,9 +139,6 @@ impl EventManager {
         };
 
         let obj = result.l()?;
-        if let Some(uuid) = leave_player_uuid {
-            crate::java::native_callbacks::utils::remove_cached_player(&uuid);
-        }
         if obj.is_null() {
             return Ok(FireEventResponse {
                 cancelled: false,
@@ -168,95 +152,46 @@ impl EventManager {
         Ok(response)
     }
 
-    pub fn ensure_player_registered_fast(
-        jvm: &jni::JavaVM,
-        player: &Arc<Player>,
-        server: &Arc<Server>,
-    ) {
-        let player_permission_level = player.permission_lvl.load();
-        let is_op = player_permission_level > pumpkin_util::permission::PermissionLvl::Zero
-            || server
-                .data
-                .operator_config
-                .try_read()
-                .is_ok_and(|ops| ops.get_entry(&player.gameprofile.id).is_some());
-        let entity_id = player.living_entity.entity.entity_id;
-        let uuid = player.gameprofile.id;
-
+    pub fn ensure_player_registered_fast(jvm: &jni::JavaVM, player: &PlayerMeta) {
         {
             let map = REGISTERED_PLAYERS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if map.get(&uuid) == Some(&(entity_id, is_op)) {
+            if map.get(&player.uuid) == Some(&(player.entity_id, player.is_op)) {
                 return;
             }
         }
 
         let _ = jvm.attach_current_thread(|env| -> Result<()> {
-            Self::ensure_player_registered(env, player, server)
+            Self::ensure_player_registered(env, player)
         });
     }
 
-    fn ensure_player_registered(
-        env: &mut Env,
-        player: &Arc<Player>,
-        server: &Arc<Server>,
-    ) -> Result<()> {
-        let player_permission_level = player.permission_lvl.load();
-        let is_op = player_permission_level > pumpkin_util::permission::PermissionLvl::Zero
-            || server
-                .data
-                .operator_config
-                .try_read()
-                .is_ok_and(|ops| ops.get_entry(&player.gameprofile.id).is_some());
-        let entity_id = player.living_entity.entity.entity_id;
-        let uuid = player.gameprofile.id;
-
+    fn ensure_player_registered(env: &mut Env, player: &PlayerMeta) -> Result<()> {
         {
             let mut map = REGISTERED_PLAYERS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if map.get(&uuid) == Some(&(entity_id, is_op)) {
+            if map.get(&player.uuid) == Some(&(player.entity_id, player.is_op)) {
                 return Ok(());
             }
             // Insert before calling JNI so any re-entrant event for the same player
             // during channel injection does not recursively call `register_player_raw`.
-            map.insert(uuid, (entity_id, is_op));
+            map.insert(player.uuid, (player.entity_id, player.is_op));
         }
 
-        if let Err(e) = Self::register_player_raw(env, player, entity_id, is_op) {
+        if let Err(e) = Self::register_player_raw(env, player) {
             if let Ok(mut map) = REGISTERED_PLAYERS.lock() {
-                map.remove(&uuid);
+                map.remove(&player.uuid);
             }
             return Err(e);
         }
         Ok(())
     }
 
-    pub fn register_player(
-        env: &mut Env,
-        player: &Arc<Player>,
-        server: &Arc<Server>,
-    ) -> Result<()> {
-        let player_permission_level = player.permission_lvl.load();
-        let is_op = player_permission_level > pumpkin_util::permission::PermissionLvl::Zero
-            || server
-                .data
-                .operator_config
-                .try_read()
-                .is_ok_and(|ops| ops.get_entry(&player.gameprofile.id).is_some());
-        let entity_id = player.living_entity.entity.entity_id;
-        Self::register_player_raw(env, player, entity_id, is_op)
-    }
-
-    fn register_player_raw(
-        env: &mut Env,
-        player: &Arc<Player>,
-        entity_id: i32,
-        is_op: bool,
-    ) -> Result<()> {
-        let uuid_jstr = env.new_string(player.gameprofile.id.to_string())?;
-        let name_jstr = env.new_string(&player.gameprofile.name)?;
+    fn register_player_raw(env: &mut Env, player: &PlayerMeta) -> Result<()> {
+        let uuid_jstr = env.new_string(player.uuid.to_string())?;
+        let name_jstr = env.new_string(&player.name)?;
 
         if let Err(e) = env.call_static_method(
             jni::jni_str!("org/patchbukkit/network/VirtualChannelManager"),
@@ -265,8 +200,8 @@ impl EventManager {
             &[
                 (&uuid_jstr).into(),
                 (&name_jstr).into(),
-                jni::objects::JValue::Bool(is_op),
-                jni::objects::JValue::Int(entity_id),
+                jni::objects::JValue::Bool(player.is_op),
+                jni::objects::JValue::Int(player.entity_id),
             ],
         ) {
             if env.exception_check() {

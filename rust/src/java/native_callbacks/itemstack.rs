@@ -1,21 +1,11 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::Cursor;
-
-use pumpkin_data::Enchantment;
-use pumpkin_data::data_component::DataComponent;
-use pumpkin_data::data_component_impl::{
-    CustomDataImpl, CustomNameImpl, DamageImpl, EnchantmentsImpl, EquipmentSlot, LoreImpl,
-    UnbreakableImpl,
-};
-use pumpkin_data::item::Item;
-use pumpkin_data::item_stack::ItemStack as PumpkinItemStack;
-use pumpkin_nbt::Nbt;
-use pumpkin_nbt::deserializer::NbtReadHelperJava;
-use pumpkin_util::text::TextComponent;
 
 use crate::{
-    java::native_callbacks::{CALLBACK_CONTEXT, utils::with_player},
+    java::native_callbacks::{
+        CALLBACK_CONTEXT,
+        nbt::{bytes_to_tree, tree_to_bytes},
+        utils::with_player,
+    },
     proto::patchbukkit::{
         common::Uuid,
         itemstack::{
@@ -24,201 +14,159 @@ use crate::{
             SetPlayerInventorySlotRequest, SetPlayerSelectedSlotRequest,
         },
     },
+    wit::{
+        WitEquipmentSlot, WitItemStack, WitTextComponent, enchantment_from_name,
+        enchantment_to_name, to_wit_uuid,
+    },
 };
 
-fn pumpkin_item_to_proto(stack: &PumpkinItemStack) -> ProtoItemStack {
-    if stack.is_empty() {
-        ProtoItemStack {
-            r#type: "minecraft:air".to_string(),
-            amount: 0,
-            damage: 0,
-            custom_name: String::new(),
-            lore: Vec::new(),
-            enchantments: HashMap::new(),
-            unbreakable: false,
-            custom_data: Vec::new(),
-            item_nbt: Vec::new(),
-        }
-    } else {
-        let registry_key = stack.item.registry_key;
-        let r#type = if registry_key.starts_with("minecraft:") {
-            registry_key.to_string()
-        } else {
-            format!("minecraft:{registry_key}")
-        };
-        let damage = stack
-            .get_data_component::<DamageImpl>()
-            .map_or(0, |d| d.damage.max(0) as u32);
-        let custom_name = stack
-            .get_data_component::<CustomNameImpl>()
-            .map(|c| c.name.clone().get_text())
-            .unwrap_or_default();
-        let lore = stack
-            .get_data_component::<LoreImpl>()
-            .map(|l| l.lines.iter().map(|line| line.clone().get_text()).collect())
-            .unwrap_or_default();
-        let mut enchantments = HashMap::new();
-        if let Some(enc_impl) = stack.get_data_component::<EnchantmentsImpl>() {
-            for (enc, lvl) in enc_impl.enchantment.iter() {
-                let key = if enc.name.starts_with("minecraft:") {
-                    enc.name.to_string()
-                } else {
-                    format!("minecraft:{}", enc.name)
-                };
-                enchantments.insert(key, (*lvl).max(1) as u32);
-            }
-        }
-        let unbreakable = stack.get_data_component::<UnbreakableImpl>().is_some();
-        let custom_data = stack
-            .get_data_component::<CustomDataImpl>()
-            .map(|c| Nbt::new(String::new(), c.data.clone()).write().to_vec())
-            .unwrap_or_default();
-
-        let mut item_compound = pumpkin_nbt::compound::NbtCompound::new();
-        stack.write_item_stack(&mut item_compound);
-        let item_nbt = Nbt::new(String::new(), item_compound).write().to_vec();
-
-        ProtoItemStack {
-            r#type,
-            amount: u32::from(stack.item_count),
-            damage,
-            custom_name,
-            lore,
-            enchantments,
-            unbreakable,
-            custom_data,
-            item_nbt,
-        }
+pub(crate) fn empty_proto_item() -> ProtoItemStack {
+    ProtoItemStack {
+        r#type: "minecraft:air".to_string(),
+        amount: 0,
+        damage: 0,
+        custom_name: String::new(),
+        lore: Vec::new(),
+        enchantments: HashMap::new(),
+        unbreakable: false,
+        custom_data: Vec::new(),
+        item_nbt: Vec::new(),
     }
 }
 
-pub(crate) fn proto_item_to_pumpkin(proto: Option<&ProtoItemStack>) -> PumpkinItemStack {
-    let Some(proto) = proto else {
-        return PumpkinItemStack::EMPTY.clone();
+pub(crate) fn wit_item_to_proto(stack: Option<&WitItemStack>) -> ProtoItemStack {
+    let Some(stack) = stack else {
+        return empty_proto_item();
     };
+    let count = stack.get_count();
+    let registry_key = stack.get_registry_key();
+    if count == 0 || registry_key == "air" || registry_key == "minecraft:air" {
+        return empty_proto_item();
+    }
+
+    let r#type = if registry_key.starts_with("minecraft:") {
+        registry_key
+    } else {
+        format!("minecraft:{registry_key}")
+    };
+    let damage = stack.get_damage().max(0) as u32;
+    let custom_name = stack
+        .get_custom_name()
+        .map(|c| c.get_text())
+        .unwrap_or_default();
+    let lore = stack
+        .get_lore()
+        .into_iter()
+        .map(|line| line.get_text())
+        .collect();
+    let mut enchantments = HashMap::new();
+    for enc in stack.get_enchantments() {
+        let key = format!("minecraft:{}", enchantment_to_name(enc.enchantment));
+        enchantments.insert(key, enc.level.max(1));
+    }
+    let unbreakable = stack.is_unbreakable();
+    let custom_data = stack
+        .get_raw_custom_data()
+        .and_then(|tree| tree_to_bytes(&tree))
+        .unwrap_or_default();
+    let item_nbt = stack
+        .to_nbt()
+        .ok()
+        .flatten()
+        .and_then(|tree| tree_to_bytes(&tree))
+        .unwrap_or_default();
+
+    ProtoItemStack {
+        r#type,
+        amount: u32::from(count),
+        damage,
+        custom_name,
+        lore,
+        enchantments,
+        unbreakable,
+        custom_data,
+        item_nbt,
+    }
+}
+
+fn set_custom_data_bytes(stack: &WitItemStack, data: &[u8]) {
+    if let Some(tree) = bytes_to_tree(data) {
+        let _ = stack.set_raw_custom_data(&tree);
+    }
+}
+
+pub(crate) fn proto_item_to_wit(proto: Option<&ProtoItemStack>) -> Option<WitItemStack> {
+    let proto = proto?;
     if proto.amount == 0 || proto.r#type.is_empty() {
-        return PumpkinItemStack::EMPTY.clone();
+        return None;
     }
-    if !proto.item_nbt.is_empty() {
-        let mut reader = NbtReadHelperJava::new(Cursor::new(proto.item_nbt.as_slice()));
-        if let Some(mut stack) = Nbt::read(&mut reader)
-            .ok()
-            .and_then(|nbt| PumpkinItemStack::read_item_stack(&nbt.root_tag))
-        {
-            if !proto.custom_data.is_empty()
-                && stack.get_data_component::<CustomDataImpl>().is_none()
-            {
-                let mut custom_reader =
-                    NbtReadHelperJava::new(Cursor::new(proto.custom_data.as_slice()));
-                if let Ok(custom_nbt) = Nbt::read(&mut custom_reader) {
-                    stack.set_data_component(CustomDataImpl::new(custom_nbt.root_tag));
-                }
-            }
-            return stack;
-        }
-    }
-    let key = proto
+    let clean_type = proto
         .r#type
         .strip_prefix("minecraft:")
         .unwrap_or(&proto.r#type);
-    if let Some(item) = Item::from_registry_key(key) {
-        let mut stack = PumpkinItemStack::new(proto.amount as u8, item);
-        if proto.damage > 0 {
-            stack.set_data_component(DamageImpl {
-                damage: proto.damage as i32,
-            });
-        }
-        if !proto.custom_name.is_empty() {
-            stack.set_data_component(CustomNameImpl {
-                name: TextComponent::text(proto.custom_name.clone()),
-            });
-        }
-        if !proto.lore.is_empty() {
-            stack.set_data_component(LoreImpl {
-                lines: proto
-                    .lore
-                    .iter()
-                    .map(|line| TextComponent::text(line.clone()))
-                    .collect(),
-            });
-        }
-        if !proto.enchantments.is_empty() {
-            let mut encs = Vec::new();
-            for (enc_key, lvl) in &proto.enchantments {
-                let clean = enc_key.strip_prefix("minecraft:").unwrap_or(enc_key);
-                if let Some(enc) =
-                    Enchantment::from_name(clean).or_else(|| Enchantment::from_name(enc_key))
-                {
-                    encs.push((enc, (*lvl).max(1) as i32));
-                }
-            }
-            if !encs.is_empty() {
-                stack
-                    .patch
-                    .retain(|(id, _)| *id != DataComponent::Enchantments);
-                stack.patch.push((
-                    DataComponent::Enchantments,
-                    Some(Box::new(EnchantmentsImpl {
-                        enchantment: Cow::Owned(encs),
-                    })),
-                ));
-            }
-        }
-        if proto.unbreakable {
-            stack.set_data_component(UnbreakableImpl);
-        }
-        if !proto.custom_data.is_empty() {
-            let mut reader = NbtReadHelperJava::new(Cursor::new(proto.custom_data.as_slice()));
-            if let Ok(nbt) = Nbt::read(&mut reader) {
-                stack.set_data_component(CustomDataImpl::new(nbt.root_tag));
-            }
-        }
-        stack
-    } else {
-        PumpkinItemStack::EMPTY.clone()
+    if clean_type == "air" {
+        return None;
     }
+
+    if !proto.item_nbt.is_empty()
+        && let Some(stack) =
+            bytes_to_tree(&proto.item_nbt).and_then(|tree| WitItemStack::from_nbt(&tree))
+    {
+        if !proto.custom_data.is_empty() && stack.get_raw_custom_data().is_none() {
+            set_custom_data_bytes(&stack, &proto.custom_data);
+        }
+        return Some(stack);
+    }
+
+    let stack = WitItemStack::new(clean_type, proto.amount.min(255) as u8);
+    if proto.damage > 0 {
+        stack.set_damage(proto.damage as i32);
+    }
+    if !proto.custom_name.is_empty() {
+        stack.set_custom_name(Some(WitTextComponent::text(&proto.custom_name)));
+    }
+    if !proto.lore.is_empty() {
+        let lines: Vec<WitTextComponent> = proto
+            .lore
+            .iter()
+            .map(|line| WitTextComponent::text(line))
+            .collect();
+        stack.set_lore(lines);
+    }
+    for (enc_key, lvl) in &proto.enchantments {
+        if let Some(enc) = enchantment_from_name(enc_key) {
+            stack.add_enchantment(enc, (*lvl).max(1));
+        }
+    }
+    if proto.unbreakable {
+        stack.set_unbreakable(true);
+    }
+    if !proto.custom_data.is_empty() {
+        set_custom_data_bytes(&stack, &proto.custom_data);
+    }
+    Some(stack)
 }
 
 pub fn ffi_native_bridge_get_player_inventory_impl(
     request: Uuid,
 ) -> Option<GetPlayerInventoryResponse> {
     with_player(Some(&request), |player| {
-        let selected_slot = u32::from(player.inventory.get_selected_slot());
-
-        let main_inventory = player
-            .inventory
-            .main_inventory
-            .try_read()
-            .map(|main_guard| main_guard.iter().map(pumpkin_item_to_proto).collect())
-            .unwrap_or_default();
-
-        let (off_hand, helmet, chestplate, leggings, boots) =
-            if let Ok(eq_guard) = player.inventory.entity_equipment.try_lock() {
-                (
-                    pumpkin_item_to_proto(&eq_guard.get(&EquipmentSlot::OFF_HAND)),
-                    pumpkin_item_to_proto(&eq_guard.get(&EquipmentSlot::HEAD)),
-                    pumpkin_item_to_proto(&eq_guard.get(&EquipmentSlot::CHEST)),
-                    pumpkin_item_to_proto(&eq_guard.get(&EquipmentSlot::LEGS)),
-                    pumpkin_item_to_proto(&eq_guard.get(&EquipmentSlot::FEET)),
-                )
-            } else {
-                (
-                    pumpkin_item_to_proto(PumpkinItemStack::EMPTY),
-                    pumpkin_item_to_proto(PumpkinItemStack::EMPTY),
-                    pumpkin_item_to_proto(PumpkinItemStack::EMPTY),
-                    pumpkin_item_to_proto(PumpkinItemStack::EMPTY),
-                    pumpkin_item_to_proto(PumpkinItemStack::EMPTY),
-                )
-            };
+        let inv = player.get_inventory();
+        let selected_slot = u32::from(inv.get_selected_slot());
+        let main_inventory = inv
+            .get_storage_contents()
+            .iter()
+            .map(|opt| wit_item_to_proto(opt.as_ref()))
+            .collect();
 
         GetPlayerInventoryResponse {
             main_inventory,
             selected_slot,
-            off_hand: Some(off_hand),
-            helmet: Some(helmet),
-            chestplate: Some(chestplate),
-            leggings: Some(leggings),
-            boots: Some(boots),
+            off_hand: Some(wit_item_to_proto(inv.get_off_hand().as_ref())),
+            helmet: Some(wit_item_to_proto(inv.get_helmet().as_ref())),
+            chestplate: Some(wit_item_to_proto(inv.get_chestplate().as_ref())),
+            leggings: Some(wit_item_to_proto(inv.get_leggings().as_ref())),
+            boots: Some(wit_item_to_proto(inv.get_boots().as_ref())),
         }
     })
 }
@@ -226,36 +174,24 @@ pub fn ffi_native_bridge_get_player_inventory_impl(
 pub fn ffi_native_bridge_set_player_inventory_slot_impl(
     request: SetPlayerInventorySlotRequest,
 ) -> Option<()> {
-    let slot = request.slot as usize;
-    let pumpkin_item = proto_item_to_pumpkin(request.item.as_ref());
+    let slot = request.slot;
+    let item = proto_item_to_wit(request.item.as_ref());
 
     with_player(request.uuid.as_ref(), |player| {
+        let inv = player.get_inventory();
         if slot < 36 {
-            let mut main_guard = player
-                .inventory
-                .main_inventory
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            main_guard[slot] = pumpkin_item;
+            inv.as_inventory().set_item(slot, item);
         } else {
-            let eq_slot = match slot {
-                36 => Some(EquipmentSlot::FEET),
-                37 => Some(EquipmentSlot::LEGS),
-                38 => Some(EquipmentSlot::CHEST),
-                39 => Some(EquipmentSlot::HEAD),
-                40 => Some(EquipmentSlot::OFF_HAND),
-                _ => None,
-            };
-            if let Some(eq_slot) = eq_slot {
-                let mut eq_guard = player
-                    .inventory
-                    .entity_equipment
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                eq_guard.put(&eq_slot, pumpkin_item);
+            match slot {
+                36 => inv.set_boots(item),
+                37 => inv.set_leggings(item),
+                38 => inv.set_chestplate(item),
+                39 => inv.set_helmet(item),
+                40 => inv.set_off_hand(item),
+                _ => {}
             }
         }
-        player.on_screen_handler_opened(&player.player_screen_handler);
+        inv.sync();
     })
 }
 
@@ -264,7 +200,7 @@ pub fn ffi_native_bridge_set_player_selected_slot_impl(
 ) -> Option<()> {
     with_player(request.uuid.as_ref(), |player| {
         if request.slot < 9 {
-            player.inventory.set_selected_slot(request.slot as u8);
+            player.get_inventory().set_selected_slot(request.slot as u8);
         }
     })
 }
@@ -272,63 +208,21 @@ pub fn ffi_native_bridge_set_player_selected_slot_impl(
 pub fn ffi_native_bridge_set_player_equipment_impl(
     request: SetPlayerEquipmentRequest,
 ) -> Option<()> {
-    let pumpkin_item = proto_item_to_pumpkin(request.item.as_ref());
     let slot_type = request.slot_type;
 
     if let Some(()) = with_player(request.uuid.as_ref(), |player| {
+        let item = proto_item_to_wit(request.item.as_ref());
+        let inv = player.get_inventory();
         match slot_type {
-            0 => {
-                // Main Hand
-                player.inventory.set_held_item(pumpkin_item.clone());
-            }
-            1 => {
-                // Off Hand
-                let mut eq = player
-                    .inventory
-                    .entity_equipment
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                eq.put(&EquipmentSlot::OFF_HAND, pumpkin_item.clone());
-            }
-            2 => {
-                // Feet
-                let mut eq = player
-                    .inventory
-                    .entity_equipment
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                eq.put(&EquipmentSlot::FEET, pumpkin_item.clone());
-            }
-            3 => {
-                // Legs
-                let mut eq = player
-                    .inventory
-                    .entity_equipment
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                eq.put(&EquipmentSlot::LEGS, pumpkin_item.clone());
-            }
-            4 => {
-                // Chest
-                let mut eq = player
-                    .inventory
-                    .entity_equipment
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                eq.put(&EquipmentSlot::CHEST, pumpkin_item.clone());
-            }
-            5 => {
-                // Head
-                let mut eq = player
-                    .inventory
-                    .entity_equipment
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                eq.put(&EquipmentSlot::HEAD, pumpkin_item.clone());
-            }
+            0 => inv.set_main_hand(item),
+            1 => inv.set_off_hand(item),
+            2 => inv.set_boots(item),
+            3 => inv.set_leggings(item),
+            4 => inv.set_chestplate(item),
+            5 => inv.set_helmet(item),
             _ => {}
         }
-        player.on_screen_handler_opened(&player.player_screen_handler);
+        inv.sync();
     }) {
         return Some(());
     }
@@ -337,27 +231,22 @@ pub fn ffi_native_bridge_set_player_equipment_impl(
     let ctx = CALLBACK_CONTEXT.get()?;
     let target_uuid = uuid::Uuid::parse_str(&request.uuid.as_ref()?.value).ok()?;
     let eq_slot = match slot_type {
-        0 => EquipmentSlot::MAIN_HAND,
-        1 => EquipmentSlot::OFF_HAND,
-        2 => EquipmentSlot::FEET,
-        3 => EquipmentSlot::LEGS,
-        4 => EquipmentSlot::CHEST,
-        5 => EquipmentSlot::HEAD,
+        0 => WitEquipmentSlot::MainHand,
+        1 => WitEquipmentSlot::OffHand,
+        2 => WitEquipmentSlot::Feet,
+        3 => WitEquipmentSlot::Legs,
+        4 => WitEquipmentSlot::Chest,
+        5 => WitEquipmentSlot::Head,
         _ => return Some(()),
     };
 
-    for world in ctx.plugin_context.server.worlds.load().iter() {
-        if let Some(entity) = world.get_entity_by_uuid(target_uuid)
-            && let Some(living) = entity.get_living_entity()
+    let wit_uuid = to_wit_uuid(target_uuid);
+    for world in ctx.server.get_all_worlds() {
+        if let Some(entity) = world.get_entity_by_uuid(wit_uuid)
+            && let Some(living) = entity.as_living()
         {
-            {
-                let mut eq = living
-                    .entity_equipment
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                eq.put(&eq_slot, pumpkin_item.clone());
-            }
-            living.send_equipment_changes(&[(eq_slot, pumpkin_item)]);
+            let item = proto_item_to_wit(request.item.as_ref());
+            living.set_equipment(eq_slot, item);
             return Some(());
         }
     }
@@ -369,19 +258,14 @@ pub fn ffi_native_bridge_get_entity_equipment_impl(
     request: Uuid,
 ) -> Option<GetEntityEquipmentResponse> {
     if let Some(resp) = with_player(Some(&request), |player| {
-        let main_hand = pumpkin_item_to_proto(&player.inventory.held_item());
-        let eq = player
-            .inventory
-            .entity_equipment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inv = player.get_inventory();
         GetEntityEquipmentResponse {
-            main_hand: Some(main_hand),
-            off_hand: Some(pumpkin_item_to_proto(&eq.get(&EquipmentSlot::OFF_HAND))),
-            helmet: Some(pumpkin_item_to_proto(&eq.get(&EquipmentSlot::HEAD))),
-            chestplate: Some(pumpkin_item_to_proto(&eq.get(&EquipmentSlot::CHEST))),
-            leggings: Some(pumpkin_item_to_proto(&eq.get(&EquipmentSlot::LEGS))),
-            boots: Some(pumpkin_item_to_proto(&eq.get(&EquipmentSlot::FEET))),
+            main_hand: Some(wit_item_to_proto(inv.get_main_hand().as_ref())),
+            off_hand: Some(wit_item_to_proto(inv.get_off_hand().as_ref())),
+            helmet: Some(wit_item_to_proto(inv.get_helmet().as_ref())),
+            chestplate: Some(wit_item_to_proto(inv.get_chestplate().as_ref())),
+            leggings: Some(wit_item_to_proto(inv.get_leggings().as_ref())),
+            boots: Some(wit_item_to_proto(inv.get_boots().as_ref())),
         }
     }) {
         return Some(resp);
@@ -389,21 +273,30 @@ pub fn ffi_native_bridge_get_entity_equipment_impl(
 
     let ctx = CALLBACK_CONTEXT.get()?;
     let target_uuid = uuid::Uuid::parse_str(&request.value).ok()?;
-    for world in ctx.plugin_context.server.worlds.load().iter() {
-        if let Some(entity) = world.get_entity_by_uuid(target_uuid)
-            && let Some(living) = entity.get_living_entity()
+    let wit_uuid = to_wit_uuid(target_uuid);
+    for world in ctx.server.get_all_worlds() {
+        if let Some(entity) = world.get_entity_by_uuid(wit_uuid)
+            && let Some(living) = entity.as_living()
         {
-            let eq = living
-                .entity_equipment
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             return Some(GetEntityEquipmentResponse {
-                main_hand: Some(pumpkin_item_to_proto(&eq.get(&EquipmentSlot::MAIN_HAND))),
-                off_hand: Some(pumpkin_item_to_proto(&eq.get(&EquipmentSlot::OFF_HAND))),
-                helmet: Some(pumpkin_item_to_proto(&eq.get(&EquipmentSlot::HEAD))),
-                chestplate: Some(pumpkin_item_to_proto(&eq.get(&EquipmentSlot::CHEST))),
-                leggings: Some(pumpkin_item_to_proto(&eq.get(&EquipmentSlot::LEGS))),
-                boots: Some(pumpkin_item_to_proto(&eq.get(&EquipmentSlot::FEET))),
+                main_hand: Some(wit_item_to_proto(
+                    living.get_equipment(WitEquipmentSlot::MainHand).as_ref(),
+                )),
+                off_hand: Some(wit_item_to_proto(
+                    living.get_equipment(WitEquipmentSlot::OffHand).as_ref(),
+                )),
+                helmet: Some(wit_item_to_proto(
+                    living.get_equipment(WitEquipmentSlot::Head).as_ref(),
+                )),
+                chestplate: Some(wit_item_to_proto(
+                    living.get_equipment(WitEquipmentSlot::Chest).as_ref(),
+                )),
+                leggings: Some(wit_item_to_proto(
+                    living.get_equipment(WitEquipmentSlot::Legs).as_ref(),
+                )),
+                boots: Some(wit_item_to_proto(
+                    living.get_equipment(WitEquipmentSlot::Feet).as_ref(),
+                )),
             });
         }
     }
@@ -415,12 +308,12 @@ pub fn ffi_native_bridge_get_player_ender_chest_impl(
     request: Uuid,
 ) -> Option<GetPlayerEnderChestResponse> {
     with_player(Some(&request), |player| {
-        let items_guard = player
-            .ender_chest_inventory
-            .items
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let items = items_guard.iter().map(pumpkin_item_to_proto).collect();
+        let items = player
+            .get_ender_chest()
+            .get_all_items()
+            .iter()
+            .map(|opt| wit_item_to_proto(opt.as_ref()))
+            .collect();
         GetPlayerEnderChestResponse { items }
     })
 }
@@ -428,143 +321,25 @@ pub fn ffi_native_bridge_get_player_ender_chest_impl(
 pub fn ffi_native_bridge_set_player_ender_chest_slot_impl(
     request: SetPlayerEnderChestSlotRequest,
 ) -> Option<()> {
-    let slot = request.slot as usize;
-    let pumpkin_item = proto_item_to_pumpkin(request.item.as_ref());
+    let slot = request.slot;
+    let item = proto_item_to_wit(request.item.as_ref());
     with_player(request.uuid.as_ref(), |player| {
         if slot < 27 {
-            let mut items_guard = player
-                .ender_chest_inventory
-                .items
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            items_guard[slot] = pumpkin_item;
+            player.get_ender_chest().set_item(slot, item);
         }
     })
 }
 
 pub fn ffi_native_bridge_clear_player_ender_chest_impl(request: Uuid) -> Option<()> {
     with_player(Some(&request), |player| {
-        let mut items_guard = player
-            .ender_chest_inventory
-            .items
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        items_guard.fill_with(|| PumpkinItemStack::EMPTY.clone());
+        player.get_ender_chest().clear();
     })
 }
 
 pub fn ffi_native_bridge_clear_player_inventory_impl(request: Uuid) -> Option<()> {
     with_player(Some(&request), |player| {
-        {
-            let mut main_guard = player
-                .inventory
-                .main_inventory
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            main_guard.fill_with(|| PumpkinItemStack::EMPTY.clone());
-            let mut eq_guard = player
-                .inventory
-                .entity_equipment
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            eq_guard.clear();
-        }
-        player.on_screen_handler_opened(&player.player_screen_handler);
+        let inv = player.get_inventory();
+        inv.clear_all();
+        inv.sync();
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pumpkin_data::data_component_impl::{
-        CustomDataImpl, EnchantmentGlintOverrideImpl, RepairCostImpl,
-    };
-    use pumpkin_data::item::Item;
-    use pumpkin_data::item_stack::ItemStack as PumpkinItemStack;
-    use pumpkin_nbt::compound::NbtCompound;
-
-    #[test]
-    fn test_custom_data_roundtrip() {
-        let item = Item::from_registry_key("diamond_sword").expect("diamond_sword exists");
-        let mut stack = PumpkinItemStack::new(1, item);
-        let mut compound = NbtCompound::new();
-        compound.put_string("test_key", "test_value".to_string());
-        compound.put_int("test_int", 12345);
-        stack.set_data_component(CustomDataImpl::new(compound.clone()));
-
-        let proto = pumpkin_item_to_proto(&stack);
-        assert!(!proto.custom_data.is_empty());
-
-        let restored_stack = proto_item_to_pumpkin(Some(&proto));
-        let restored_custom_data = restored_stack
-            .get_data_component::<CustomDataImpl>()
-            .expect("CustomDataImpl should be preserved");
-
-        assert_eq!(restored_custom_data.data, compound);
-        assert_eq!(
-            restored_custom_data.data.get_string("test_key"),
-            Some("test_value")
-        );
-        assert_eq!(restored_custom_data.data.get_int("test_int"), Some(12345));
-    }
-
-    #[test]
-    fn test_all_data_components_roundtrip() {
-        let item = Item::from_registry_key("diamond_sword").expect("diamond_sword exists");
-        let mut stack = PumpkinItemStack::new(2, item);
-        stack.set_data_component(DamageImpl { damage: 15 });
-        stack.set_data_component(CustomNameImpl {
-            name: TextComponent::text("Legendary Blade"),
-        });
-        stack.set_data_component(LoreImpl {
-            lines: vec![TextComponent::text("Forged in fire")],
-        });
-        stack.set_data_component(UnbreakableImpl);
-        stack.set_data_component(RepairCostImpl { cost: 7 });
-        stack.set_data_component(EnchantmentGlintOverrideImpl { glint: true });
-
-        let mut custom = NbtCompound::new();
-        custom.put_string("quest", "dragon_slayer".into());
-        stack.set_data_component(CustomDataImpl::new(custom));
-
-        let proto = pumpkin_item_to_proto(&stack);
-        assert!(!proto.item_nbt.is_empty());
-        assert!(!proto.custom_data.is_empty());
-        assert_eq!(proto.amount, 2);
-        assert_eq!(proto.damage, 15);
-        assert_eq!(proto.custom_name, "Legendary Blade");
-        assert!(proto.unbreakable);
-
-        let restored = proto_item_to_pumpkin(Some(&proto));
-        assert_eq!(restored.item_count, 2);
-        assert_eq!(
-            restored.get_data_component::<DamageImpl>().unwrap().damage,
-            15
-        );
-        assert_eq!(
-            restored
-                .get_data_component::<CustomNameImpl>()
-                .unwrap()
-                .name
-                .clone()
-                .get_text(),
-            "Legendary Blade"
-        );
-        assert!(restored.get_data_component::<UnbreakableImpl>().is_some());
-        assert_eq!(
-            restored
-                .get_data_component::<RepairCostImpl>()
-                .unwrap()
-                .cost,
-            7
-        );
-        assert!(
-            restored
-                .get_data_component::<EnchantmentGlintOverrideImpl>()
-                .unwrap()
-                .glint
-        );
-        let custom_res = restored.get_data_component::<CustomDataImpl>().unwrap();
-        assert_eq!(custom_res.data.get_string("quest"), Some("dragon_slayer"));
-    }
 }

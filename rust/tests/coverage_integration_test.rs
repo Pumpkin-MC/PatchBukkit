@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::bot::BotClient;
-use patchbukkit::{
-    PatchBukkitPlugin, commands::SimpleCommandSender, directories::setup_directories,
-    java::jvm::commands::JvmCommand,
+use common::harness::{
+    TestServerHarness, ipc_trigger_console_command, stage_patchbukkit_plugin,
+    wait_for_patchbukkit_ready,
 };
-use pumpkin::{PumpkinServer, data::VanillaData, plugin::Context};
+use pumpkin::{PumpkinServer, data::VanillaData, plugin::loader::PluginLoader};
 use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
-use tokio::sync::oneshot;
+use pumpkin_wasm_host::WasmPluginLoader;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_live_player_and_pumpkin_state_coverage() {
@@ -22,28 +22,19 @@ async fn test_live_player_and_pumpkin_state_coverage() {
 
     let temp_dir = tempfile::tempdir().expect("Failed to create tempdir");
     let prev_dir = std::env::current_dir().expect("Failed to get current dir");
-    let test_plugins_dir = if prev_dir.join("java").exists() {
-        prev_dir.join("java/patchbukkit/build/test-plugins")
-    } else if let Some(parent) = prev_dir.parent() {
-        parent.join("java/patchbukkit/build/test-plugins")
-    } else {
-        std::path::PathBuf::from("java/patchbukkit/build/test-plugins")
-    };
-    let test_plugin_jar = if prev_dir.join("java").exists() {
-        prev_dir.join("java/patchbukkit-test-plugin/build/libs/patchbukkit-test-plugin.jar")
-    } else if let Some(parent) = prev_dir.parent() {
-        parent.join("java/patchbukkit-test-plugin/build/libs/patchbukkit-test-plugin.jar")
-    } else {
-        std::path::PathBuf::from(
-            "java/patchbukkit-test-plugin/build/libs/patchbukkit-test-plugin.jar",
-        )
-    };
-    assert!(
-        test_plugin_jar.exists(),
-        "patchbukkit-test-plugin.jar must be built first at {test_plugin_jar:?}"
-    );
-
+    let test_plugins_dir = TestServerHarness::resolve_test_plugins_dir(&prev_dir);
     std::env::set_current_dir(temp_dir.path()).expect("Failed to set current dir");
+
+    let plugins_dir = stage_patchbukkit_plugin(
+        temp_dir.path(),
+        &prev_dir,
+        &test_plugins_dir,
+        &["patchbukkit-test-plugin.jar"],
+    );
+    assert!(
+        plugins_dir.join("patchbukkit-test-plugin.jar").exists(),
+        "patchbukkit-test-plugin.jar must be built and staged"
+    );
 
     let basic_config = BasicConfiguration {
         default_level_name: "world".to_string(),
@@ -58,6 +49,10 @@ async fn test_live_player_and_pumpkin_state_coverage() {
     advanced_config.networking.bedrock.enabled = false;
     advanced_config.commands.use_console = false;
 
+    let wasm_loader = Arc::new(WasmPluginLoader::new(false));
+    let native_wit_loader = Arc::new(wasm_loader.native_wit_loader());
+    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = vec![wasm_loader, native_wit_loader];
+
     let vanilla_data = VanillaData::load();
     let telemetry_config = TelemetryConfig::default();
     let pumpkin_server = Arc::new(
@@ -66,7 +61,7 @@ async fn test_live_player_and_pumpkin_state_coverage() {
             advanced_config,
             telemetry_config,
             vanilla_data,
-            vec![],
+            plugin_loaders,
             false,
         )
         .await
@@ -80,74 +75,8 @@ async fn test_live_player_and_pumpkin_state_coverage() {
         .local_addr()
         .expect("Should have local address");
 
-    let metadata = pumpkin::plugin::PluginMetadata {
-        name: "patchbukkit".to_string(),
-        version: "0.1.0".to_string(),
-        authors: vec!["PumpkinMC".to_string()],
-        description: "PatchBukkit".to_string(),
-        dependencies: vec![],
-        permissions: vec![],
-    };
-
-    let handlers = Arc::clone(&pumpkin_server.server.plugin_manager.handlers);
-    let context = Arc::new(Context::new(
-        metadata,
-        pumpkin_server.server.clone(),
-        handlers,
-        Arc::clone(&pumpkin_server.server.plugin_manager),
-        Arc::clone(&pumpkin::LOGGER_IMPL),
-    ));
-
-    let dirs = setup_directories(&context, "patchbukkit-plugins")
-        .expect("Failed to setup PatchBukkit directories");
-
-    // Share Paper 26.3 cache
-    let shared_paper_cache = test_plugins_dir.join("paper-cache");
-    let _ = fs::create_dir_all(&shared_paper_cache);
-    if let Some(cache_parent) = dirs.paper.parent() {
-        let _ = fs::create_dir_all(cache_parent);
-        let _ = fs::remove_dir_all(&dirs.paper);
-        #[cfg(unix)]
-        let _ = std::os::unix::fs::symlink(&shared_paper_cache, &dirs.paper);
-    }
-
-    fs::copy(
-        &test_plugin_jar,
-        dirs.plugins.join("patchbukkit-test-plugin.jar"),
-    )
-    .expect("Failed to copy patchbukkit-test-plugin.jar");
-
-    patchbukkit::events::handler::JVM_READY.store(false, std::sync::atomic::Ordering::Release);
-    let plugin = PatchBukkitPlugin::new();
-    patchbukkit::on_load_inner(&plugin, context.clone())
-        .await
-        .expect("Failed to on_load PatchBukkit");
-
-    // Wait for JVM + plugins ready
-    let mut initialized = false;
-    for _ in 0..200 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if !patchbukkit::events::handler::JVM_READY.load(std::sync::atomic::Ordering::Acquire) {
-            continue;
-        }
-        let (tx, rx) = oneshot::channel();
-        if plugin
-            .command_tx
-            .send(JvmCommand::TriggerCommand {
-                full_command: "version".to_string(),
-                command_sender: SimpleCommandSender::Console,
-                respond_to: tx,
-            })
-            .await
-            .is_ok()
-            && let Ok(res) = rx.await
-            && res.is_ok()
-        {
-            initialized = true;
-            break;
-        }
-    }
-    assert!(initialized, "PatchBukkit JVM should be initialized");
+    pumpkin_server.init_plugins().await;
+    wait_for_patchbukkit_ready(&pumpkin_server).await;
 
     // Start Pumpkin network accept loop
     let server_run = pumpkin_server.clone();
@@ -173,21 +102,10 @@ async fn test_live_player_and_pumpkin_state_coverage() {
         .expect("CoverageBot must exist in Pumpkin server");
 
     // Run the live PLAYER_BRIDGE conformance suite via Bukkit
-    let (tx, rx) = oneshot::channel();
-    plugin
-        .command_tx
-        .send(JvmCommand::TriggerCommand {
-            full_command: "pbtest player_bridge".to_string(),
-            command_sender: SimpleCommandSender::Console,
-            respond_to: tx,
-        })
-        .await
-        .expect("Failed to send pbtest player_bridge");
-    let res = rx.await.expect("Failed to receive command response");
+    let res = ipc_trigger_console_command(&pumpkin_server, "pbtest player_bridge").await;
     assert!(res.is_ok(), "pbtest player_bridge command failed: {res:?}");
 
-    let results_path = dirs
-        .plugins
+    let results_path = plugins_dir
         .join("PatchBukkitTest")
         .join("pbtest-results.txt");
     assert!(
@@ -238,11 +156,11 @@ async fn test_live_player_and_pumpkin_state_coverage() {
     // Clean shutdown
     drop(bot);
     server_task.abort();
-    patchbukkit::on_unload_inner(&plugin, context.clone())
+    pumpkin_server
+        .server
+        .plugin_manager
+        .unload_all_plugins()
         .await
-        .expect("Failed to on_unload PatchBukkit");
+        .expect("Failed to unload PatchBukkit");
     let _ = std::env::set_current_dir(&prev_dir);
-    tokio::task::spawn_blocking(move || drop(plugin))
-        .await
-        .unwrap();
 }

@@ -8,13 +8,11 @@ use std::{
 };
 
 use jni::{Env, InitArgsBuilder, JNIVersion, JavaVM};
-use pumpkin::{entity::player::Player, plugin::Context, server::Server};
-use pumpkin_protocol::java::client::play::CommandSuggestion;
 use tokio::sync::mpsc;
 
 use crate::{
-    commands::SimpleCommandSender,
-    events::handler::JvmEventPayload,
+    commands::{SimpleCommandSender, TabSuggestion},
+    events::handler::{JvmEventPayload, PlayerMeta},
     java::{
         installation::check_java_installation,
         jvm::commands::{JvmCommand, Location},
@@ -25,11 +23,22 @@ use crate::{
         plugin::{command_manager::CommandManager, event_manager::EventManager},
     },
     proto::patchbukkit::events::{FireEventResponse, event::Data},
+    wit::WitContext,
 };
 
 static GLOBAL_JVM: OnceLock<Arc<JavaVM>> = OnceLock::new();
 static NEXT_THREAD_ID: AtomicUsize = AtomicUsize::new(1);
 static PRIMARY_LOCK: ReentrantJvmLock = ReentrantJvmLock::new();
+static ACTIVE_COMMANDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAST_TICK_HEARTBEAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
 
 thread_local! {
     static CURRENT_THREAD_ID: usize = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
@@ -75,6 +84,24 @@ impl ReentrantJvmLock {
     #[inline]
     pub fn is_locked_by_current_thread(&self) -> bool {
         self.owner.load(Ordering::Relaxed) == current_thread_id()
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<ReentrantJvmGuard<'_>> {
+        let tid = current_thread_id();
+        if self.owner.load(Ordering::Relaxed) == tid {
+            self.depth.fetch_add(1, Ordering::Relaxed);
+            return Some(ReentrantJvmGuard { lock: self });
+        }
+        if self
+            .owner
+            .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.depth.store(1, Ordering::Relaxed);
+            return Some(ReentrantJvmGuard { lock: self });
+        }
+        None
     }
 
     #[inline]
@@ -156,22 +183,61 @@ pub fn is_jvm_worker_thread() -> bool {
     IS_JVM_WORKER_THREAD.with(Cell::get) || PRIMARY_LOCK.is_locked_by_current_thread()
 }
 
+/// Temporarily yields `PRIMARY_LOCK` while the current thread is parked inside a synchronous
+/// WIT host call that may re-enter PatchBukkit (e.g. `server.execute_command` or
+/// `player.perform_command`) on a different Tokio worker thread, then re-acquires the lock
+/// with its original re-entrancy depth before returning to Java.
+pub struct PrimaryLockYieldGuard {
+    saved_depth: usize,
+}
+
+impl PrimaryLockYieldGuard {
+    #[must_use]
+    pub fn enter() -> Self {
+        let tid = current_thread_id();
+        if PRIMARY_LOCK.owner.load(Ordering::Relaxed) == tid {
+            let saved_depth = PRIMARY_LOCK.depth.swap(0, Ordering::Relaxed);
+            PRIMARY_LOCK.owner.store(0, Ordering::SeqCst);
+            if PRIMARY_LOCK.waiters.load(Ordering::SeqCst) > 0 {
+                let _guard = PRIMARY_LOCK
+                    .wait_mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                PRIMARY_LOCK.condvar.notify_all();
+            }
+            Self { saved_depth }
+        } else {
+            Self { saved_depth: 0 }
+        }
+    }
+}
+
+impl Drop for PrimaryLockYieldGuard {
+    fn drop(&mut self) {
+        if self.saved_depth > 0 {
+            let guard = PRIMARY_LOCK.lock();
+            PRIMARY_LOCK
+                .depth
+                .store(self.saved_depth, Ordering::Relaxed);
+            std::mem::forget(guard);
+        }
+    }
+}
+
 /// Like [`dispatch_packet_direct`] but returns the Java upcall result (`None` if not dispatched).
 /// For outbound packets `Some(1)` means the Java pipeline now owns delivery of the packet.
 #[must_use]
 pub fn dispatch_packet_direct_result(
-    player: &Arc<Player>,
-    server: &Arc<Server>,
+    player: &PlayerMeta,
     packet_id: i32,
     payload: &[u8],
     is_outbound: bool,
 ) -> Option<i32> {
     let jvm = GLOBAL_JVM.get()?;
     ensure_thread_attached(jvm);
-    crate::java::native_callbacks::utils::cache_player(player.clone());
-    EventManager::ensure_player_registered_fast(jvm, player, server);
+    EventManager::ensure_player_registered_fast(jvm, player);
     crate::java::native_callbacks::fast_path::try_dispatch_packet_upcall_result(
-        player.gameprofile.id,
+        player.uuid,
         packet_id,
         payload,
         is_outbound,
@@ -182,8 +248,7 @@ pub fn dispatch_packet_direct_result(
 /// without Protobuf encoding, payload cloning, or cross-thread channel hopping.
 #[must_use]
 pub fn dispatch_packet_direct(
-    player: &Arc<Player>,
-    server: &Arc<Server>,
+    player: &PlayerMeta,
     packet_id: i32,
     payload: &[u8],
     is_outbound: bool,
@@ -192,9 +257,8 @@ pub fn dispatch_packet_direct(
         return false;
     };
     ensure_thread_attached(jvm);
-    crate::java::native_callbacks::utils::cache_player(player.clone());
-    EventManager::ensure_player_registered_fast(jvm, player, server);
-    try_dispatch_packet_upcall(player.gameprofile.id, packet_id, payload, is_outbound)
+    EventManager::ensure_player_registered_fast(jvm, player);
+    try_dispatch_packet_upcall(player.uuid, packet_id, payload, is_outbound)
 }
 
 #[inline]
@@ -238,6 +302,56 @@ pub fn fire_event_direct(payload: JvmEventPayload, plugin: String) -> Option<Fir
     }
 }
 
+/// Dispatches `ServerTickStartEvent` on Pumpkin's ticker thread without deadlocking when another
+/// thread currently holds `PRIMARY_LOCK` (e.g. a synchronous command awaiting an async scheduled task).
+///
+/// When `PRIMARY_LOCK` is free, runs the full `ServerTickStartEvent` under `PRIMARY_LOCK`.
+/// When `PRIMARY_LOCK` is busy, advances `SchedulerBridge.onServerTick` via the Panama FFM upcall
+/// so `CraftScheduler` continues dispatching async tasks and Pumpkin's ticker is never stalled.
+pub fn dispatch_server_tick_direct(tick: i32) {
+    LAST_TICK_HEARTBEAT_MS.store(monotonic_ms(), Ordering::Relaxed);
+    let Some(jvm) = GLOBAL_JVM.get() else {
+        return;
+    };
+    if let Some(_guard) = PRIMARY_LOCK.try_lock() {
+        let payload = JvmEventPayload {
+            event: crate::proto::patchbukkit::events::Event {
+                data: Some(Data::ServerTickStart(
+                    crate::proto::patchbukkit::events::ServerTickStartEvent { tick },
+                )),
+            },
+            context: crate::events::handler::EventContext { player: None },
+        };
+        let _ = jvm.attach_current_thread(|env| -> anyhow::Result<FireEventResponse> {
+            THREAD_ATTACHED.with(|flag| flag.set(true));
+            EventManager::fire_event_static(env, payload, String::new())
+        });
+    } else {
+        ensure_thread_attached(jvm);
+        let _ = crate::java::native_callbacks::fast_path::try_dispatch_heartbeat_upcall();
+    }
+}
+
+/// Keeps `CraftScheduler` ticking when a long synchronous command (such as `/pbtest all`)
+/// holds Pumpkin's root guest admission permit across tick boundaries and blocks
+/// `ServerTickStartEvent` from arriving.
+pub fn tick_scheduler_if_command_stalled() {
+    if ACTIVE_COMMANDS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let now = monotonic_ms();
+    let last = LAST_TICK_HEARTBEAT_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 45 {
+        return;
+    }
+    let Some(jvm) = GLOBAL_JVM.get() else {
+        return;
+    };
+    LAST_TICK_HEARTBEAT_MS.store(now, Ordering::Relaxed);
+    ensure_thread_attached(jvm);
+    let _ = crate::java::native_callbacks::fast_path::try_dispatch_heartbeat_upcall();
+}
+
 #[must_use]
 pub fn fire_event_reentrant(payload: JvmEventPayload, plugin: String) -> Option<FireEventResponse> {
     fire_event_direct(payload, plugin)
@@ -251,6 +365,14 @@ pub fn trigger_command_direct(
 ) -> Option<anyhow::Result<()>> {
     let jvm = GLOBAL_JVM.get()?;
     let _guard = PRIMARY_LOCK.lock();
+    struct ActiveCommandGuard;
+    impl Drop for ActiveCommandGuard {
+        fn drop(&mut self) {
+            ACTIVE_COMMANDS.fetch_sub(1, Ordering::Release);
+        }
+    }
+    ACTIVE_COMMANDS.fetch_add(1, Ordering::AcqRel);
+    let _cmd_guard = ActiveCommandGuard;
     let res = jvm
         .attach_current_thread(|env| -> anyhow::Result<()> {
             THREAD_ATTACHED.with(|flag| flag.set(true));
@@ -266,7 +388,7 @@ pub fn get_tab_complete_direct(
     command_sender: SimpleCommandSender,
     full_command: String,
     location: Option<Location>,
-) -> Option<Option<Vec<CommandSuggestion>>> {
+) -> Option<Option<Vec<TabSuggestion>>> {
     let jvm = GLOBAL_JVM.get()?;
     let _guard = PRIMARY_LOCK.lock();
     let res = match jvm.attach_current_thread(|env| -> anyhow::Result<_> {
@@ -292,7 +414,7 @@ pub struct JvmWorker {
     pub event_manager: EventManager,
     pub command_manager: CommandManager,
     jvm: Option<Arc<JavaVM>>,
-    context: Option<Arc<Context>>,
+    context: Option<Arc<WitContext>>,
 }
 
 impl JvmWorker {
@@ -320,6 +442,7 @@ impl JvmWorker {
                     plugins_dir,
                     respond_to,
                     context,
+                    server,
                     runtime_handle,
                     command_tx,
                     config,
@@ -327,6 +450,7 @@ impl JvmWorker {
                     let _guard = PRIMARY_LOCK.lock();
                     init_callback_context(
                         context.clone(),
+                        server,
                         runtime_handle,
                         command_tx,
                         config.clone(),

@@ -1,14 +1,15 @@
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Result;
-use pumpkin::plugin::Context;
-use pumpkin_protocol::java::client::play::CommandSuggestion;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{
-    commands::SimpleCommandSender, config::patchbukkit::PatchBukkitConfig,
-    events::handler::JvmEventPayload, proto::patchbukkit::events::FireEventResponse,
+    commands::{SimpleCommandSender, TabSuggestion},
+    config::patchbukkit::PatchBukkitConfig,
+    events::handler::JvmEventPayload,
+    proto::patchbukkit::events::FireEventResponse,
+    wit::{WitContext, WitServer},
 };
 
 pub enum JvmCommand {
@@ -18,7 +19,8 @@ pub enum JvmCommand {
         paper_runtime_path: PathBuf,
         plugins_dir: PathBuf,
         respond_to: oneshot::Sender<Result<()>>,
-        context: Arc<Context>,
+        context: Arc<WitContext>,
+        server: Arc<WitServer>,
         runtime_handle: tokio::runtime::Handle,
         command_tx: mpsc::Sender<Self>,
         config: PatchBukkitConfig,
@@ -42,7 +44,7 @@ pub enum JvmCommand {
     GetCommandTabComplete {
         command_sender: SimpleCommandSender,
         full_command: String,
-        respond_to: oneshot::Sender<Option<Vec<CommandSuggestion>>>,
+        respond_to: oneshot::Sender<Option<Vec<TabSuggestion>>>,
         location: Option<Location>,
     },
 }

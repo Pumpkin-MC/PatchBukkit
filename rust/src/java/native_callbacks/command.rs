@@ -1,8 +1,10 @@
 use std::sync::{LazyLock, Mutex};
 
-use pumpkin_util::permission::{Permission, PermissionDefault};
-
-use crate::{commands::init_java_command, proto::patchbukkit::command::RegisterCommandRequest};
+use crate::{
+    commands::register_java_wit_command,
+    proto::patchbukkit::command::RegisterCommandRequest,
+    wit::{WitPermission, WitPermissionDefault},
+};
 
 static COMMAND_REGISTER_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -55,24 +57,28 @@ pub fn ffi_native_bridge_register_command_impl(request: RegisterCommandRequest) 
         }
     }
 
-    let node = init_java_command(primary_name.clone(), command_tx, description);
-
     let clean_perm = cmd_name.trim_start_matches('/');
     let permission = format!("patchbukkit:command.{clean_perm}");
 
-    let registry = plugin_context.server.permission_manager.clone();
-
-    if let Err(e) = registry.register_permission(Permission::new(
-        &permission,
-        &format!("Allows running command `{cmd_name}` from `{plugin_name}`"),
-        PermissionDefault::Allow,
-    )) {
+    if let Err(e) = plugin_context.register_permission(&WitPermission {
+        node: permission.clone(),
+        description: format!("Allows running command `{cmd_name}` from `{plugin_name}`"),
+        default: WitPermissionDefault::Allow,
+        children: Vec::new(),
+    }) {
         tracing::debug!("Permission '{}' registration notice: {}", permission, e);
     }
 
     {
         let _guard = COMMAND_REGISTER_LOCK.lock().unwrap();
-        plugin_context.register_command_with_aliases(node, &alias_names, permission.clone());
+        register_java_wit_command(
+            &plugin_context,
+            primary_name.clone(),
+            &alias_names,
+            &description,
+            &permission,
+            command_tx,
+        );
     }
 
     tracing::info!(
