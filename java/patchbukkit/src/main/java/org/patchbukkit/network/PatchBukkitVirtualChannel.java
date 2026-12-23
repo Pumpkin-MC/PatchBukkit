@@ -117,6 +117,10 @@ public class PatchBukkitVirtualChannel extends EmbeddedChannel {
             pipelineDepth--;
             drainPendingTasks();
         }
+        // Connection passes anything that is not a Packet on to EmbeddedChannel's queue, which nobody reads.
+        for (Object left; (left = readInbound()) != null; ) {
+            io.netty.util.ReferenceCountUtil.release(left);
+        }
         return this;
     }
 
