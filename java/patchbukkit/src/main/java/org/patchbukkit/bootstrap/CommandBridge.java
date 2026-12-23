@@ -35,18 +35,18 @@ public final class CommandBridge {
     private CommandBridge() {}
 
     public static void patch() {
-        try {
-            ByteBuddyAgent.install();
-            ByteBuddy byteBuddy = new ByteBuddy();
-            byteBuddy
-                .redefine(PaperCommands.class)
-                .visit(Advice.to(RegisterBrigadierAdvice.class).on(
-                    ElementMatchers.named("registerWithFlagsInternal")
-                ))
-                .make()
-                .load(PaperCommands.class.getClassLoader(), ClassReloadingStrategy.fromInstalledAgent());
-            byteBuddy
-                .redefine(org.bukkit.command.SimpleCommandMap.class)
+        BridgePatcher.register(
+            PaperCommands.class,
+            "CommandBridge",
+            builder -> builder.visit(Advice.to(RegisterBrigadierAdvice.class).on(
+                ElementMatchers.named("registerWithFlagsInternal")
+            ))
+        );
+
+        BridgePatcher.register(
+            org.bukkit.command.SimpleCommandMap.class,
+            "CommandBridge",
+            builder -> builder
                 .visit(Advice.to(RegisterSimpleCommandAdvice.class).on(
                     ElementMatchers.named("register")
                         .and(ElementMatchers.takesArguments(String.class, String.class, Command.class))
@@ -59,32 +59,25 @@ public final class CommandBridge {
                     ElementMatchers.named("register")
                         .and(ElementMatchers.takesArguments(String.class, Command.class, boolean.class, String.class))
                 ))
-                .make()
-                .load(org.bukkit.command.SimpleCommandMap.class.getClassLoader(), ClassReloadingStrategy.fromInstalledAgent());
-            byteBuddy
-                .redefine(CraftServer.class)
-                .visit(Advice.to(SyncCommandsAdvice.class).on(
-                    ElementMatchers.named("syncCommands")
-                        .and(ElementMatchers.takesNoArguments())
-                ))
-                .make()
-                .load(CraftServer.class.getClassLoader(), ClassReloadingStrategy.fromInstalledAgent());
-            try {
-                byteBuddy
-                    .redefine(io.papermc.paper.command.brigadier.bukkit.BukkitBrigForwardingMap.class)
-                    .visit(Advice.to(PutForwardingMapAdvice.class).on(
-                        ElementMatchers.named("put")
-                            .and(ElementMatchers.takesArguments(String.class, Command.class))
-                    ))
-                    .make()
-                    .load(io.papermc.paper.command.brigadier.bukkit.BukkitBrigForwardingMap.class.getClassLoader(), ClassReloadingStrategy.fromInstalledAgent());
-            } catch (Throwable t) {
-                LOGGER.log(Level.FINE, "[PatchBukkit] BukkitBrigForwardingMap patching skipped", t);
-            }
-            LOGGER.info("[PatchBukkit] Successfully patched PaperCommands, SimpleCommandMap, and CraftServer with ByteBuddy");
-        } catch (Throwable t) {
-            LOGGER.log(Level.WARNING, "[PatchBukkit] Failed to patch command managers", t);
-        }
+        );
+
+        BridgePatcher.register(
+            CraftServer.class,
+            "CommandBridge",
+            builder -> builder.visit(Advice.to(SyncCommandsAdvice.class).on(
+                ElementMatchers.named("syncCommands")
+                    .and(ElementMatchers.takesNoArguments())
+            ))
+        );
+
+        BridgePatcher.registerByName(
+            "io.papermc.paper.command.brigadier.bukkit.BukkitBrigForwardingMap",
+            "CommandBridge",
+            builder -> builder.visit(Advice.to(PutForwardingMapAdvice.class).on(
+                ElementMatchers.named("put")
+                    .and(ElementMatchers.takesArguments(String.class, Command.class))
+            ))
+        );
     }
 
     public static class RegisterBrigadierAdvice {
@@ -358,7 +351,8 @@ public final class CommandBridge {
             String key = entry.getKey();
             if (key == null) continue;
             String cleanKey = key.trim().toLowerCase(java.util.Locale.ROOT);
-            if (VANILLA_COMMANDS.contains(cleanKey)) continue;
+            boolean isPluginCommand = cmd instanceof org.bukkit.command.PluginIdentifiableCommand;
+            if (!isPluginCommand && VANILLA_COMMANDS.contains(cleanKey)) continue;
 
             String pluginName = "plugin";
             if (cmd instanceof org.bukkit.command.PluginIdentifiableCommand pic && pic.getPlugin() != null) {
@@ -367,7 +361,7 @@ public final class CommandBridge {
 
             if (cleanKey.contains(":")) {
                 String bare = cleanKey.substring(cleanKey.indexOf(':') + 1).trim();
-                if (!bare.isEmpty() && !VANILLA_COMMANDS.contains(bare)) {
+                if (!bare.isEmpty() && (isPluginCommand || !VANILLA_COMMANDS.contains(bare))) {
                     onBukkitCommandRegistered(bare, pluginName, cmd);
                 }
             }
@@ -456,6 +450,28 @@ public final class CommandBridge {
         return org.bukkit.Bukkit.getConsoleSender();
     }
 
+    /** Command name only, for logs: arguments can hold secrets such as AuthMe's /login password. */
+    static String commandLabel(String command) {
+        String s = command == null ? "" : command.trim();
+        if (s.startsWith("/")) s = s.substring(1);
+        return "/" + s.split("(?U)\\s+", 2)[0];
+    }
+
+    /**
+     * The throwable's class names and stack traces without its messages: Paper wraps command failures in a
+     * CommandException whose message is the whole command line.
+     */
+    static Throwable redacted(Throwable t) {
+        return redacted(t, 0);
+    }
+
+    private static Throwable redacted(Throwable t, int depth) {
+        if (t == null || depth > 16) return null;
+        Throwable r = new Throwable(t.getClass().getName(), redacted(t.getCause(), depth + 1));
+        r.setStackTrace(t.getStackTrace());
+        return r;
+    }
+
     public static boolean dispatchRaw(String senderUuid, String senderName, boolean isOp, String commandLine) {
         Boolean prevThreadState = HeadlessPaperServer.enterPrimaryThread();
         try {
@@ -470,7 +486,7 @@ public final class CommandBridge {
                         new org.bukkit.event.player.PlayerCommandPreprocessEvent(player, fullWithSlash);
                     org.bukkit.Bukkit.getPluginManager().callEvent(event);
                     if (event.isCancelled()) {
-                        LOGGER.info("[PatchBukkit] PlayerCommandPreprocessEvent was cancelled (handled by plugin) for: " + fullWithSlash);
+                        LOGGER.info("[PatchBukkit] PlayerCommandPreprocessEvent was cancelled (handled by plugin) for: " + commandLabel(fullWithSlash));
                         return true;
                     }
                     if (event.getMessage() != null && !event.getMessage().equals(fullWithSlash)) {
@@ -478,7 +494,7 @@ public final class CommandBridge {
                         cmdWithoutSlash = fullWithSlash.startsWith("/") ? fullWithSlash.substring(1).trim() : fullWithSlash;
                     }
                 } catch (Throwable t) {
-                    LOGGER.log(Level.WARNING, "[PatchBukkit] Error firing PlayerCommandPreprocessEvent for: " + fullWithSlash, t);
+                    LOGGER.log(Level.WARNING, "[PatchBukkit] Error firing PlayerCommandPreprocessEvent for: " + commandLabel(fullWithSlash), redacted(t));
                 }
             } else if (sender != null) {
                 try {
@@ -486,7 +502,7 @@ public final class CommandBridge {
                         new org.bukkit.event.server.ServerCommandEvent(sender, cmdWithoutSlash);
                     org.bukkit.Bukkit.getPluginManager().callEvent(event);
                     if (event.isCancelled()) {
-                        LOGGER.info("[PatchBukkit] ServerCommandEvent was cancelled (handled by plugin) for: " + cmdWithoutSlash);
+                        LOGGER.info("[PatchBukkit] ServerCommandEvent was cancelled (handled by plugin) for: " + commandLabel(cmdWithoutSlash));
                         return true;
                     }
                     if (event.getCommand() != null) {
@@ -496,35 +512,35 @@ public final class CommandBridge {
                         }
                     }
                 } catch (Throwable t) {
-                    LOGGER.log(Level.WARNING, "[PatchBukkit] Error firing ServerCommandEvent for: " + cmdWithoutSlash, t);
+                    LOGGER.log(Level.WARNING, "[PatchBukkit] Error firing ServerCommandEvent for: " + commandLabel(cmdWithoutSlash), redacted(t));
                 }
             }
 
             if (HeadlessPaperServer.isBooted()) {
                 try {
                     boolean handled = HeadlessPaperServer.get().server.dispatchCommand(sender, cmdWithoutSlash);
-                    LOGGER.info("[PatchBukkit] dispatchCommand('" + cmdWithoutSlash + "') sender=" + sender.getName()
+                    LOGGER.info("[PatchBukkit] dispatchCommand('" + commandLabel(cmdWithoutSlash) + "') sender=" + sender.getName()
                         + " (" + sender.getClass().getSimpleName() + ") -> " + handled);
                     if (handled) {
                         return true;
                     }
-                    LOGGER.info("[PatchBukkit] dispatchCommand returned false for '" + cmdWithoutSlash + "' sender="
+                    LOGGER.info("[PatchBukkit] dispatchCommand returned false for '" + commandLabel(cmdWithoutSlash) + "' sender="
                         + sender.getName() + " (" + sender.getClass().getSimpleName() + ") op=" + sender.isOp());
                 } catch (Throwable t) {
-                    LOGGER.log(Level.WARNING, "[PatchBukkit] dispatchCommand threw for '" + cmdWithoutSlash + "' sender=" + sender.getName(), t);
+                    LOGGER.log(Level.WARNING, "[PatchBukkit] dispatchCommand threw for '" + commandLabel(cmdWithoutSlash) + "' sender=" + sender.getName(), redacted(t));
                 }
                 try {
                     boolean r = HeadlessPaperServer.get().server.getCommandMap().dispatch(sender, cmdWithoutSlash);
-                    LOGGER.info("[PatchBukkit] commandMap.dispatch fallback for '" + cmdWithoutSlash + "' -> " + r);
+                    LOGGER.info("[PatchBukkit] commandMap.dispatch fallback for '" + commandLabel(cmdWithoutSlash) + "' -> " + r);
                     return r;
                 } catch (Throwable t) {
-                    LOGGER.log(Level.WARNING, "[PatchBukkit] commandMap.dispatch threw for '" + cmdWithoutSlash + "'", t);
+                    LOGGER.log(Level.WARNING, "[PatchBukkit] commandMap.dispatch threw for '" + commandLabel(cmdWithoutSlash) + "'", redacted(t));
                 }
                 return false;
             }
             return org.bukkit.Bukkit.dispatchCommand(sender, cmdWithoutSlash);
         } catch (Throwable t) {
-            LOGGER.log(Level.SEVERE, "Error dispatching command: " + commandLine, t);
+            LOGGER.log(Level.SEVERE, "Error dispatching command: " + commandLabel(commandLine), redacted(t));
             return false;
         } finally {
             HeadlessPaperServer.restoreThreadState(prevThreadState);
@@ -584,7 +600,7 @@ public final class CommandBridge {
             }
             return list.toArray(new String[0]);
         } catch (Throwable t) {
-            LOGGER.log(Level.WARNING, "Error during tab completion: " + fullCommand, t);
+            LOGGER.log(Level.WARNING, "Error during tab completion: " + commandLabel(fullCommand), redacted(t));
             return new String[0];
         } finally {
             HeadlessPaperServer.restoreThreadState(prevThreadState);

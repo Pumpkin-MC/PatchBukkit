@@ -1,8 +1,10 @@
 use anyhow::Result;
 use jni::Env;
-use pumpkin_protocol::java::client::play::CommandSuggestion;
 
-use crate::{commands::SimpleCommandSender, java::jvm::commands::Location};
+use crate::{
+    commands::{SimpleCommandSender, TabSuggestion},
+    java::jvm::commands::Location,
+};
 
 pub struct CommandManager;
 
@@ -24,7 +26,7 @@ impl CommandManager {
         sender: SimpleCommandSender,
         full_command: String,
         location: Option<Location>,
-    ) -> Option<Vec<CommandSuggestion>> {
+    ) -> Option<Vec<TabSuggestion>> {
         Self::get_tab_complete_static(env, sender, full_command, location)
     }
 
@@ -33,7 +35,7 @@ impl CommandManager {
         sender: SimpleCommandSender,
         full_command: String,
         location: Option<Location>,
-    ) -> Option<Vec<CommandSuggestion>> {
+    ) -> Option<Vec<TabSuggestion>> {
         match Self::try_tab_complete(env, sender, full_command, location) {
             Ok(suggestions) => suggestions,
             Err(e) => {
@@ -52,7 +54,7 @@ impl CommandManager {
         sender: SimpleCommandSender,
         full_command: String,
         location: Option<Location>,
-    ) -> Result<Option<Vec<CommandSuggestion>>> {
+    ) -> Result<Option<Vec<TabSuggestion>>> {
         let (uuid_jstr, name_jstr, is_op) = match sender {
             SimpleCommandSender::Console => (None, None, true),
             SimpleCommandSender::Player(uuid_str, name, is_op) => (
@@ -106,7 +108,7 @@ impl CommandManager {
             let elem = array.get_element(env, i)?;
             if !elem.is_null() {
                 let rust_str = elem.try_to_string(env)?;
-                suggestions.push(CommandSuggestion::new(rust_str, None));
+                suggestions.push(TabSuggestion::new(rust_str, None));
             }
         }
 
@@ -153,11 +155,13 @@ impl CommandManager {
             ],
         );
 
+        // Log the command name only: arguments can hold secrets such as AuthMe's /login password.
+        let label = full_command.split_whitespace().next().unwrap_or_default();
         match result {
             Ok(val) => {
                 let handled = val.z()?;
                 if !handled {
-                    tracing::warn!("Command not handled by any Java plugin: {full_command}");
+                    tracing::warn!("Command not handled by any Java plugin: {label}");
                 }
             }
             Err(e) => {
@@ -165,7 +169,7 @@ impl CommandManager {
                     env.exception_describe();
                     env.exception_clear();
                 }
-                tracing::error!("Java exception during command dispatch '{full_command}': {e:?}");
+                tracing::error!("Java exception during command dispatch '{label}': {e:?}");
             }
         }
 

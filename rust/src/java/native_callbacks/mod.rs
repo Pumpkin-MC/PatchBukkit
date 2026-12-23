@@ -1,12 +1,13 @@
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
-use pumpkin::plugin::Context;
 use tokio::sync::mpsc;
 
 use crate::{
-    config::patchbukkit::PatchBukkitConfig, java::jvm::commands::JvmCommand,
+    config::patchbukkit::PatchBukkitConfig,
+    java::jvm::commands::JvmCommand,
     proto::initialize_ffi_callbacks,
+    wit::{WitContext, WitServer},
 };
 
 mod abilities;
@@ -17,6 +18,8 @@ pub use events::*;
 
 pub mod location;
 pub use location::*;
+
+mod nbt;
 
 pub mod message;
 pub use message::*;
@@ -56,20 +59,23 @@ pub use fast_path::*;
 pub(crate) static CALLBACK_CONTEXT: OnceLock<CallbackContext> = OnceLock::new();
 
 pub(crate) struct CallbackContext {
-    pub plugin_context: Arc<Context>,
+    pub plugin_context: Arc<WitContext>,
+    pub server: Arc<WitServer>,
     pub runtime: tokio::runtime::Handle,
     pub command_tx: mpsc::Sender<JvmCommand>,
     pub config: PatchBukkitConfig,
 }
 
 pub fn init_callback_context(
-    plugin_context: Arc<Context>,
+    plugin_context: Arc<WitContext>,
+    server: Arc<WitServer>,
     runtime: tokio::runtime::Handle,
     command_tx: mpsc::Sender<JvmCommand>,
     config: PatchBukkitConfig,
 ) -> Result<()> {
     let context = CallbackContext {
         plugin_context,
+        server,
         runtime,
         command_tx,
         config,

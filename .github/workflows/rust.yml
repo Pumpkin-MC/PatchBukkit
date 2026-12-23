@@ -75,8 +75,11 @@ jobs:
               with:
                   java-version: "25"
                   distribution: "zulu"
+            - name: Fetch Pumpkin WIT
+              shell: bash
+              run: git clone --depth 1 https://github.com/Pumpkin-MC/Pumpkin.git ../Pumpkin
             - name: Sync Pumpkin dependencies
-              run: cargo update -p pumpkin-core -p pumpkin-api-macros -p pumpkin-config -p pumpkin-data -p pumpkin-protocol -p pumpkin-util -p pumpkin-nbt
+              run: cargo update -p pumpkin-core -p pumpkin-config -p pumpkin-data -p pumpkin-protocol -p pumpkin-util -p pumpkin-wasm-host
               working-directory: rust
             - name: Clippy (debug)
               run: cargo clippy --all-targets --all-features
@@ -103,8 +106,11 @@ jobs:
               with:
                   java-version: "25"
                   distribution: "zulu"
+            - name: Fetch Pumpkin WIT
+              shell: bash
+              run: git clone --depth 1 https://github.com/Pumpkin-MC/Pumpkin.git ../Pumpkin
             - name: Sync Pumpkin dependencies
-              run: cargo update -p pumpkin-core -p pumpkin-api-macros -p pumpkin-config -p pumpkin-data -p pumpkin-protocol -p pumpkin-util -p pumpkin-nbt
+              run: cargo update -p pumpkin-core -p pumpkin-config -p pumpkin-data -p pumpkin-protocol -p pumpkin-util -p pumpkin-wasm-host
               working-directory: rust
             - name: Clippy (release)
               run: cargo clippy --release --all-targets --all-features
@@ -140,8 +146,11 @@ jobs:
               with:
                   java-version: "25"
                   distribution: "zulu"
+            - name: Fetch Pumpkin WIT
+              shell: bash
+              run: git clone --depth 1 https://github.com/Pumpkin-MC/Pumpkin.git ../Pumpkin
             - name: Sync Pumpkin dependencies
-              run: cargo update -p pumpkin-core -p pumpkin-api-macros -p pumpkin-config -p pumpkin-data -p pumpkin-protocol -p pumpkin-util -p pumpkin-nbt
+              run: cargo update -p pumpkin-core -p pumpkin-config -p pumpkin-data -p pumpkin-protocol -p pumpkin-util -p pumpkin-wasm-host
               working-directory: rust
             - name: Build Release
               shell: bash

@@ -1,6 +1,7 @@
 use crate::{
     java::native_callbacks::{CALLBACK_CONTEXT, utils::with_player},
     proto::patchbukkit::common::{Location, Uuid, Vec3, World},
+    wit::{from_wit_uuid, to_wit_uuid},
 };
 
 #[repr(C)]
@@ -12,24 +13,17 @@ pub struct Vec3FFI {
 
 pub fn ffi_native_bridge_get_location_impl(entity_uuid: Uuid) -> Option<Location> {
     if let Some(loc) = with_player(Some(&entity_uuid), |player| {
-        let base = &player.living_entity.entity;
-        let position = base.pos.load();
-        let world = base.world.load().uuid;
-        let yaw = base.yaw.load();
-        let pitch = base.pitch.load();
+        let (x, y, z) = player.get_position();
+        let world_uuid = from_wit_uuid(player.get_world().get_uuid());
         Location {
             world: Some(World {
                 uuid: Some(Uuid {
-                    value: world.to_string(),
+                    value: world_uuid.to_string(),
                 }),
             }),
-            position: Some(Vec3 {
-                x: position.x,
-                y: position.y,
-                z: position.z,
-            }),
-            yaw,
-            pitch,
+            position: Some(Vec3 { x, y, z }),
+            yaw: player.get_yaw(),
+            pitch: player.get_pitch(),
         }
     }) {
         return Some(loc);
@@ -37,33 +31,24 @@ pub fn ffi_native_bridge_get_location_impl(entity_uuid: Uuid) -> Option<Location
 
     let ctx = CALLBACK_CONTEXT.get()?;
     let uuid = uuid::Uuid::parse_str(&entity_uuid.value).ok()?;
+    let wit_uuid = to_wit_uuid(uuid);
 
-    let entity = ctx
-        .plugin_context
-        .server
-        .worlds
-        .load()
-        .iter()
-        .find_map(|world| world.get_entity_by_uuid(uuid))?;
+    for world in ctx.server.get_all_worlds() {
+        if let Some(entity) = world.get_entity_by_uuid(wit_uuid) {
+            let (x, y, z) = entity.get_position();
+            let world_uuid = from_wit_uuid(entity.get_world().get_uuid());
+            return Some(Location {
+                world: Some(World {
+                    uuid: Some(Uuid {
+                        value: world_uuid.to_string(),
+                    }),
+                }),
+                position: Some(Vec3 { x, y, z }),
+                yaw: entity.get_yaw(),
+                pitch: entity.get_pitch(),
+            });
+        }
+    }
 
-    let entity = entity.get_entity();
-    let position = entity.pos.load();
-    let world = entity.world.load().uuid;
-    let yaw = entity.yaw.load();
-    let pitch = entity.pitch.load();
-
-    Some(Location {
-        world: Some(World {
-            uuid: Some(Uuid {
-                value: world.to_string(),
-            }),
-        }),
-        position: Some(Vec3 {
-            x: position.x,
-            y: position.y,
-            z: position.z,
-        }),
-        yaw,
-        pitch,
-    })
+    None
 }
