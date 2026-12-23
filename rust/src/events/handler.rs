@@ -1841,7 +1841,7 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
                 data.cancelled = resp.cancelled;
             }
             if blocking {
-                let _ = event.set_block_piston_extend(&data);
+                let _ = event.set_block_piston_extend(data);
             }
         }
         WitEventType::BlockPistonRetract => {
@@ -1858,7 +1858,7 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
                 data.cancelled = resp.cancelled;
             }
             if blocking {
-                let _ = event.set_block_piston_retract(&data);
+                let _ = event.set_block_piston_retract(data);
             }
         }
         WitEventType::NotePlay => {
@@ -2410,7 +2410,7 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
                 data.cancelled = resp.cancelled;
             }
             if blocking {
-                let _ = event.set_inventory_move_item(&data);
+                let _ = event.set_inventory_move_item(data);
             }
         }
         WitEventType::InventoryPickupItem => {
@@ -3358,7 +3358,7 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
                 }
             }
             if blocking {
-                let _ = event.set_entity_damage_by_block(&data);
+                let _ = event.set_entity_damage_by_block(data);
             }
         }
         WitEventType::EntityDamageByEntity => {
@@ -3382,7 +3382,7 @@ pub fn handle_wit_event(event_id: u32, server: &WitServer, event: &WitEvent) {
                 }
             }
             if blocking {
-                let _ = event.set_entity_damage_by_entity(&data);
+                let _ = event.set_entity_damage_by_entity(data);
             }
         }
         WitEventType::EntityDropItem => {
